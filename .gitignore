@@ -1,2 +1,31 @@
-node_modules
+# Dependencies
+node_modules/
+mobile/node_modules/
+
+# Environment & Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Android / Build Artifacts & Signing
+*.apk
+*.aab
+*.jks
+*.keystore
+mobile/.expo/
+mobile/dist/
+mobile/build/
+mobile/android/app/build/
+
+# Logs & Test Coverage
+*.log
+npm-debug.log*
+coverage/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
