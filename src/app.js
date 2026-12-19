@@ -7,8 +7,12 @@ const OpenApiValidator = require('express-openapi-validator');
 const { loadSpec } = require('./spec');
 const { createStore } = require('./store');
 const logic = require('./logic');
+const { createJobs } = require('./jobs');
+const { randomUUID } = require('crypto');
 
 const START = Date.now();
+const BOOT_ID = randomUUID(); // changes on every process start: lets a client notice a restart (cold start, redeploy)
+const MAX_PHOTO_BYTES = 3 * 1024 * 1024;
 const CATEGORIES = ['bed', 'mattress', 'wardrobe', 'desk', 'chair', 'shelf', 'lamp', 'rug', 'curtain', 'storage', 'mirror', 'table'];
 const STYLES = ['minimalism', 'scandinavian', 'vintage'];
 
@@ -28,6 +32,7 @@ function createApp(opts = {}) {
   const spec = loadSpec();
   const store = createStore();
   const { products, rooms } = store;
+  const jobs = createJobs(opts.jobs);
 
   const app = express();
   app.set('trust proxy', 1); // behind Render/Railway/Fly proxy, so rate limiting sees the real client IP
@@ -54,6 +59,7 @@ function createApp(opts = {}) {
   app.use(OpenApiValidator.middleware({
     apiSpec: spec,
     validateRequests: { allowUnknownQueryParameters: false },
+    fileUploader: { limits: { fileSize: MAX_PHOTO_BYTES, files: 1 } },
     validateResponses: !!opts.validateResponses,
     validateSecurity: {
       handlers: {
@@ -77,7 +83,10 @@ function createApp(opts = {}) {
 
   // ================= Health =================
   app.get('/health', (req, res) => {
-    res.json({ status: 'ok', uptimeSeconds: Math.round((Date.now() - START) / 1000), products: products.size, rooms: rooms.size });
+    res.json({
+      status: 'ok', uptimeSeconds: Math.round((Date.now() - START) / 1000), products: products.size, rooms: rooms.size,
+      bootId: BOOT_ID, startedAt: new Date(START).toISOString(), analysisJobs: jobs.size(),
+    });
   });
 
   // ================= Collection 1: Catalog =================
@@ -211,17 +220,88 @@ function createApp(opts = {}) {
     res.json(logic.shortlist(r, products));
   });
 
+  // ================= Collection 3: Analysis jobs (asynchronous AI room analysis) =================
+  const isImage = b => b.length > 12 && (
+    (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) ||                                  // JPEG
+    (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) ||                  // PNG
+    (b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP'));      // WebP
+  const csv = v => (v ? String(v).split(',').map(x => x.trim()).filter(Boolean) : []);
+  const jobHeaders = (res, view) => {
+    res.set('Cache-Control', 'no-store');
+    if (view.pollAfterMs) res.set('Retry-After', String(Math.ceil(view.pollAfterMs / 1000)));
+  };
+
+  app.post('/api/analysis-jobs', (req, res) => {
+    const scenario = jobs.scenarioFrom(req.get('x-debug-scenario'));
+    if (scenario.httpStatus) { // debug only: fail the request itself, before any job exists
+      const st = scenario.httpStatus;
+      if (st !== 504) res.set('Retry-After', '5');
+      throw httpError(st, { 429: 'TOO_MANY_REQUESTS', 503: 'SERVICE_UNAVAILABLE', 504: 'GATEWAY_TIMEOUT' }[st], `Simulated ${st} (X-Debug-Scenario).`);
+    }
+    const file = (req.files || []).find(f => f.fieldname === 'photo');
+    if (!file) throw httpError(400, 'PHOTO_REQUIRED', 'The "photo" file is required.');
+    if (!isImage(file.buffer)) throw httpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'The photo must be a JPEG, PNG or WebP image.');
+    const b = req.body;
+    const consentAt = new Date(b.consentAcceptedAt);
+    const nowMs = jobs.nowMs();
+    if (Number.isNaN(consentAt.getTime()) || consentAt.getTime() > nowMs + 5 * 60 * 1000) {
+      throw httpError(400, 'CONSENT_REQUIRED', 'consentAcceptedAt must be the time the user accepted cloud processing (not in the future).');
+    }
+    const budgetVnd = Number(b.budgetVnd), minItems = Number(b.minItems), maxItems = Number(b.maxItems);
+    if (budgetVnd < 100000 || budgetVnd > 1e9) throw httpError(400, 'VALIDATION_ERROR', 'budgetVnd must be between 100000 and 1000000000.');
+    if (minItems < 1 || maxItems < 1 || minItems > 20 || maxItems > 20) throw httpError(400, 'VALIDATION_ERROR', 'minItems and maxItems must be between 1 and 20.');
+    if (minItems > maxItems) throw httpError(400, 'VALIDATION_ERROR', 'minItems must not be greater than maxItems.');
+    const fields = {
+      roomId: b.roomId || undefined, budgetVnd, minItems, maxItems, style: b.style || 'auto', prompt: (b.prompt || '').trim(),
+      keepItems: csv(b.keepItems), replaceItems: csv(b.replaceItems), addItems: csv(b.addItems),
+    };
+    const { job, replayed } = jobs.create({
+      deviceId: deviceOf(req), idempotencyKey: req.get('idempotency-key'), photo: file.buffer, fields, scenario: scenario.name,
+    });
+    const view = jobs.view(job);
+    jobHeaders(res, view);
+    res.set('Location', `/api/analysis-jobs/${job.id}`).set('Idempotent-Replayed', String(replayed));
+    res.status(replayed ? 200 : 202).json(view);
+  });
+
+  const getJob = req => {
+    const j = jobs.get(deviceOf(req), req.params.jobId);
+    if (!j) throw httpError(404, 'JOB_NOT_FOUND', 'Job not found. It may have expired, or the server restarted. Start the analysis again with the same Idempotency-Key.');
+    return j;
+  };
+
+  app.get('/api/analysis-jobs/:jobId', (req, res) => {
+    const view = jobs.view(getJob(req));
+    jobHeaders(res, view);
+    res.json(view);
+  });
+
+  app.post('/api/analysis-jobs/:jobId/retry', (req, res) => {
+    const scenario = jobs.scenarioFrom(req.get('x-debug-scenario'));
+    const { job, changed } = jobs.retry(getJob(req), scenario.name);
+    const view = jobs.view(job);
+    jobHeaders(res, view);
+    res.status(changed ? 202 : 200).json(view);
+  });
+
   // ----- errors -----
   app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
     let status = err.status || err.statusCode || 500;
     let code = err.code && typeof err.code === 'string' && /^[A-Z_]+$/.test(err.code) ? err.code : null;
+    const explicit = !!code; // an error raised on purpose with its own code (for example 503 SERVICE_UNAVAILABLE)
     let message = err.message || 'Unexpected error.';
     if (!code) {
-      code = { 400: 'VALIDATION_ERROR', 401: 'UNAUTHORIZED', 404: 'NOT_FOUND', 405: 'METHOD_NOT_ALLOWED', 413: 'PAYLOAD_TOO_LARGE', 415: 'UNSUPPORTED_MEDIA_TYPE' }[status] || (status >= 500 ? 'INTERNAL_ERROR' : 'ERROR');
+      code = { 400: 'VALIDATION_ERROR', 401: 'UNAUTHORIZED', 404: 'NOT_FOUND', 405: 'METHOD_NOT_ALLOWED', 413: 'PAYLOAD_TOO_LARGE', 415: 'UNSUPPORTED_MEDIA_TYPE', 422: 'UNPROCESSABLE' }[status] || (status >= 500 ? 'INTERNAL_ERROR' : 'ERROR');
     }
+    if (err.code === 'LIMIT_FILE_SIZE' || (status === 413 && req.path.startsWith('/api/analysis-jobs'))) { status = 413; code = 'PHOTO_TOO_LARGE'; message = `The photo is larger than ${MAX_PHOTO_BYTES / 1048576} MB. Compress it on the device before uploading.`; }
+    if (err.code === 'LIMIT_UNEXPECTED_FILE') { status = 400; code = 'VALIDATION_ERROR'; message = 'Only one file field named "photo" is accepted.'; }
+    if (status === 400 && /idempotency-key/i.test(message) && /required|missing/i.test(message)) { code = 'IDEMPOTENCY_KEY_REQUIRED'; message = 'The Idempotency-Key header is required (16-64 characters: letters, digits, - or _).'; }
+    if (status === 400 && /required property 'photo'/.test(message)) { code = 'PHOTO_REQUIRED'; message = 'The "photo" file is required.'; }
+    if (status === 400 && /required property 'consentAcceptedAt'/.test(message)) { code = 'CONSENT_REQUIRED'; message = 'consentAcceptedAt is required: the app must ask the user to accept cloud processing first.'; }
+    if (err.retryAfterSec) res.set('Retry-After', String(err.retryAfterSec));
     if (err.type === 'entity.parse.failed') { status = 400; code = 'VALIDATION_ERROR'; message = 'Request body is not valid JSON.'; }
     if (status === 401) message = 'A valid x-api-key header is required.';
-    if (status >= 500) { console.error(err); message = 'Internal server error.'; }
+    if (status >= 500 && !explicit) { console.error(err); message = 'Internal server error.'; }
     res.status(status).json({ error: { code, message } });
   });
 

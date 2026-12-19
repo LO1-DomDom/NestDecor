@@ -1,21 +1,22 @@
 openapi: 3.0.3
 info:
   title: NestDecor API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Backend for **NestDecor**, a mobile app that helps first-time renters furnish a bare room within a budget
     (group *Domdom*, course CO3043 Mobile Application Development, Bach Khoa University).
 
-    The API has **two collections**:
+    The API has **three collections** (Catalog, Rooms and Analysis jobs). The first two are described here; **Analysis jobs** are described in the section *Analysis jobs contract* below.
 
     | Collection | Purpose |
     | --- | --- |
     | **Catalog** | Curated catalog of real, purchasable furniture: browse, filter, detail, seller link tracking, and admin CRUD. |
-    | **Rooms** | A user's room plan: size and budget, the room profile produced by the on-device model (style, light, palette), matched recommendations, and the saved shortlist. |
+    | **Rooms** | A user's room plan: size and budget, the room profile (style, light, palette), matched recommendations, and the saved shortlist. |
+    | **Analysis jobs** | Asynchronous AI analysis of a room photo plus the user's requirements. Needs the user's consent to cloud processing. |
 
     ### How the two collections work together
     1. `POST /api/rooms` with length, width and budget.
-    2. `PUT /api/rooms/{roomId}/analysis` with the style, light level and palette read **on the phone** (photos are never sent to this API).
+    2. Get the room profile (style, light level, palette): either start an **analysis job** (`POST /api/analysis-jobs`, photo uploaded after the user's consent) and copy its result, or send a profile computed elsewhere with `PUT /api/rooms/{roomId}/analysis`.
     3. `GET /api/rooms/{roomId}/recommendations` returns catalog items that fit the room size and the remaining budget, ranked by style match.
     4. `POST /api/rooms/{roomId}/saved-items` saves an item; `POST /api/catalog/products/{productId}/click` records that the seller link was opened (the signal for assumption A6).
 
@@ -25,6 +26,31 @@ info:
     - Rooms are scoped to a device by the optional `X-Device-Id` header (the app has no accounts). If omitted, the device id is `anonymous`.
     - **Sample data:** the catalog is seeded with 31 *illustrative* items. Sizes and prices are examples; seller links are marketplace search pages, not specific listings. The team replaces them with verified items (backlog T7).
     - Data is kept in memory and resets when the server restarts. Request rate is limited per IP.
+
+    ### Analysis jobs contract (client state machine <-> server)
+    Analyzing a room photo takes seconds and can fail, so it is an **asynchronous job**.
+
+    | Step | Call | Notes |
+    | --- | --- | --- |
+    | 0 | `GET /health` | Warm-up while the user fills the form. Render free instances sleep after ~15 min and need 30 to 60 s to wake. Compare `bootId` with the one you saw before: if it changed, the server restarted and old jobs are gone. |
+    | 1 | `POST /api/analysis-jobs` | `multipart/form-data` with the photo, the requirements and `consentAcceptedAt`. **`Idempotency-Key` header is required.** Returns `202` and a `jobId`. Sending the same key and the same content again returns `200` with the same job (`Idempotent-Replayed: true`), so a lost response or a double tap never creates a second AI request. |
+    | 2 | `GET /api/analysis-jobs/{jobId}` | Poll every `pollAfterMs` (also in `Retry-After`) while the app is in the foreground and online. Stop on a terminal status. |
+    | 3 | `POST /api/analysis-jobs/{jobId}/retry` | Only for `failed` jobs with `error.retryable = true`. Reuses the uploaded photo, so no second upload. |
+
+    | `status` | App state (`clientState`) | Meaning |
+    | --- | --- | --- |
+    | `queued`, `running` | `Analyzing` | Work in progress. |
+    | `succeeded` | `Succeeded` | `result` is present. |
+    | `rejected` | `Rejected` | The photo cannot be used (`rejection.code`: `NOT_A_ROOM`, `TOO_DARK`, `TOO_BLURRY`). Not retryable: replace the photo and start a new job with a **new** key. |
+    | `failed` | `Failed` | `error.code`: `AI_TIMEOUT`, `AI_RATE_LIMITED`, `AI_INVALID_OUTPUT`, `UPSTREAM_ERROR`. Retry with the retry endpoint. |
+
+    `Editing`, `ConsentPending`, `Ready`, `Uploading` and `Paused` exist only in the app (see the Design for Interruption page of the wiki).
+
+    **HTTP errors vs job errors.** `429` with `Retry-After` is this API throttling the caller (`TOO_MANY_REQUESTS`, or `TOO_MANY_JOBS` after 10 analyses in 10 minutes per device). A `429` from the AI provider never reaches the app as HTTP: it becomes a *failed job* with `AI_RATE_LIMITED`. `502`, `503` and `504` come from the hosting proxy while the instance is waking up or overloaded; they are transport errors, so retry the **same request with the same `Idempotency-Key`** after 2, 4, 8 and 16 seconds. An AI timeout inside the job is `failed` + `AI_TIMEOUT`.
+
+    **Cold start and lost jobs.** Jobs live in memory for 24 hours and do not survive a restart. `GET /api/analysis-jobs/{jobId}` then returns `404 JOB_NOT_FOUND`: the app re-sends `POST` with the **same** key and photo (safe, because the key is also gone and a new job is created).
+
+    **Testing failures.** While `ENABLE_DEBUG_SCENARIOS` is not `false`, the header `X-Debug-Scenario` forces an outcome: `ok`, `slow`, `ai_timeout`, `ai_rate_limited`, `ai_invalid_output`, `upstream_error`, `rejected_dark`, `rejected_blurry`, `rejected_not_room`, and (on `POST` only) `http_429`, `http_503`, `http_504`. The current analysis provider is a deterministic **mock**; the contract does not change when Gemini is plugged in.
 
     ### Room fit rule
     An item `fitsRoom` when its floor footprint (`widthCm x depthCm`) is at most **25 %** of the room floor area, and its longest side is at most **80 %** of the room's longer wall.
@@ -38,8 +64,10 @@ tags:
     description: Collection 1. Curated furniture catalog.
   - name: Rooms
     description: Collection 2. Room plans, on-device analysis results, recommendations and saved shortlist.
+  - name: Analysis
+    description: Collection 3. Asynchronous AI room analysis jobs (photo + requirements to detected objects, style and palette).
   - name: Health
-    description: Liveness check.
+    description: Liveness check and cold-start detection.
 paths:
   /health:
     get:
@@ -53,10 +81,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, uptimeSeconds, products, rooms]
+                required: [status, uptimeSeconds, products, rooms, bootId, startedAt, analysisJobs]
                 properties:
                   status: { type: string, example: ok }
                   uptimeSeconds: { type: integer, example: 120 }
+                  bootId: { type: string, format: uuid, description: 'Changes on every process start. If it differs from the value seen before, the server restarted and in-memory jobs are gone.' }
+                  startedAt: { type: string, format: date-time }
+                  analysisJobs: { type: integer, example: 0 }
                   products: { type: integer, example: 31 }
                   rooms: { type: integer, example: 0 }
 
@@ -429,6 +460,154 @@ paths:
               schema: { $ref: '#/components/schemas/Shortlist' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /api/analysis-jobs:
+    post:
+      tags: [Analysis]
+      summary: Start an AI room analysis job
+      description: |
+        Upload the room photo with the user's requirements. The call returns immediately with a `jobId`; poll `GET /api/analysis-jobs/{jobId}` for the outcome.
+
+        * **Idempotency.** Generate one UUID per user action ("Analyze") and send it as `Idempotency-Key`. Repeating the call with the same key and the same content returns the existing job (`200`, `Idempotent-Replayed: true`). The same key with different content is `422 IDEMPOTENCY_KEY_REUSED`.
+        * **Consent.** `consentAcceptedAt` is the time the user accepted cloud processing. It is required; without it nothing is analysed.
+        * **Photo.** JPEG, PNG or WebP, at most 3 MB. Resize and compress on the device before sending (long side about 1600 px).
+        * **Transport errors.** `502`, `503`, `504` (waking up or overloaded): retry the same request with the same key after 2, 4, 8 and 16 seconds, then show the Paused banner.
+      operationId: createAnalysisJob
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/DebugScenarioPost' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [photo, consentAcceptedAt, budgetVnd, minItems, maxItems]
+              additionalProperties: false
+              properties:
+                photo: { type: string, format: binary, description: 'Room photo: JPEG, PNG or WebP, at most 3 MB.' }
+                consentAcceptedAt: { type: string, format: date-time, description: When the user accepted cloud processing of the photo. }
+                budgetVnd: { type: string, pattern: '^[0-9]{6,10}$', example: '3000000', description: 'Maximum budget in VND, digits only, 100000 to 1000000000. (Multipart fields are text, so numbers are sent as digit strings.)' }
+                minItems: { type: string, pattern: '^[0-9]{1,2}$', example: '3', description: 'Fewest items to buy, 1 to 20.' }
+                maxItems: { type: string, pattern: '^[0-9]{1,2}$', example: '6', description: 'Most items to buy, 1 to 20, not less than minItems.' }
+                style: { type: string, enum: [auto, minimalism, scandinavian, vintage], default: auto }
+                prompt: { type: string, maxLength: 500, description: Free text wishes from the user. }
+                keepItems: { type: string, maxLength: 300, description: 'Comma-separated items to keep, for example `bed,desk`.' }
+                replaceItems: { type: string, maxLength: 300, description: Comma-separated items to replace. }
+                addItems: { type: string, maxLength: 300, description: Comma-separated items to add. }
+                roomId: { type: string, format: uuid, description: Optional link to a room created with `POST /api/rooms`. }
+      responses:
+        '202':
+          description: Job accepted. Start polling.
+          headers:
+            Location: { schema: { type: string }, description: URL of the job. }
+            Retry-After: { schema: { type: integer }, description: Seconds before the first poll. }
+            Idempotent-Replayed: { schema: { type: string, enum: ['false'] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '200':
+          description: The same `Idempotency-Key` with the same content was already accepted; this is the existing job.
+          headers:
+            Idempotent-Replayed: { schema: { type: string, enum: ['true'] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '400':
+          description: 'Invalid request. Codes: `VALIDATION_ERROR`, `PHOTO_REQUIRED`, `CONSENT_REQUIRED`, `IDEMPOTENCY_KEY_REQUIRED`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: CONSENT_REQUIRED, message: consentAcceptedAt must be the time the user accepted cloud processing (not in the future). } }
+        '413':
+          description: Photo larger than 3 MB (`PHOTO_TOO_LARGE`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '415':
+          description: The file is not a JPEG, PNG or WebP image (`UNSUPPORTED_MEDIA_TYPE`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: The key was already used with different content (`IDEMPOTENCY_KEY_REUSED`). Generate a new key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: 'Throttled (`TOO_MANY_REQUESTS` or `TOO_MANY_JOBS`). Wait `Retry-After` seconds.'
+          headers:
+            Retry-After: { schema: { type: integer }, description: Seconds to wait. }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/Transient' }
+        '504': { $ref: '#/components/responses/Transient' }
+
+  /api/analysis-jobs/{jobId}:
+    parameters:
+      - { $ref: '#/components/parameters/JobId' }
+      - { $ref: '#/components/parameters/DeviceId' }
+    get:
+      tags: [Analysis]
+      summary: Get the status of an analysis job
+      description: |
+        Poll while the app is in the foreground and has a network connection. Wait `pollAfterMs` between calls (2 s, then back off by 1.5x up to 8 s) and give up showing a spinner after 120 s of `Analyzing`: show "taking longer than expected" and keep polling in the background.
+        A `404 JOB_NOT_FOUND` means the job expired (24 h) or the server restarted: re-send `POST /api/analysis-jobs` with the same key and photo.
+      operationId: getAnalysisJob
+      responses:
+        '200':
+          description: Current state of the job.
+          headers:
+            Retry-After: { schema: { type: integer }, description: Present while the job is not finished. }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '404':
+          description: Unknown or expired job (`JOB_NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/Transient' }
+        '504': { $ref: '#/components/responses/Transient' }
+
+  /api/analysis-jobs/{jobId}/retry:
+    parameters:
+      - { $ref: '#/components/parameters/JobId' }
+      - { $ref: '#/components/parameters/DeviceId' }
+    post:
+      tags: [Analysis]
+      summary: Retry a failed job
+      description: |
+        Starts a new attempt on the same job and reuses the stored photo (no second upload). Calling it while the job is already running, or after it succeeded, changes nothing and returns the current job with `200`, so a double tap is safe.
+        A `rejected` job, or a failure with `retryable = false`, returns `409 JOB_NOT_RETRYABLE`.
+      operationId: retryAnalysisJob
+      parameters:
+        - { $ref: '#/components/parameters/DebugScenarioRetry' }
+      responses:
+        '202':
+          description: A new attempt started.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '200':
+          description: Nothing to retry; this is the current job.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '404':
+          description: Unknown or expired job (`JOB_NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: The job cannot be retried (`JOB_NOT_RETRYABLE`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -449,6 +628,29 @@ components:
       required: true
       description: Room id returned by `POST /api/rooms`.
       schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: One UUID per user action. Reuse it only to repeat the same request.
+      schema: { type: string, minLength: 16, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$', example: 6f1c2a54-3d0e-4a8b-9f27-1c5d7b8e9a10 }
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DebugScenarioPost:
+      name: X-Debug-Scenario
+      in: header
+      required: false
+      description: 'Testing only (disabled when `ENABLE_DEBUG_SCENARIOS=false`). Forces the outcome of the job, or fails the request itself with `http_429`, `http_503` or `http_504`.'
+      schema: { type: string, enum: [ok, slow, ai_timeout, ai_rate_limited, ai_invalid_output, upstream_error, rejected_dark, rejected_blurry, rejected_not_room, http_429, http_503, http_504] }
+    DebugScenarioRetry:
+      name: X-Debug-Scenario
+      in: header
+      required: false
+      description: Testing only. Outcome of the new attempt (default `ok`).
+      schema: { type: string, enum: [ok, slow, ai_timeout, ai_rate_limited, ai_invalid_output, upstream_error, rejected_dark, rejected_blurry, rejected_not_room] }
     DeviceId:
       name: X-Device-Id
       in: header
@@ -482,6 +684,11 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    Transient:
+      description: 'Hosting proxy or server not ready (waking up from sleep, overloaded). Retry the same request with the same `Idempotency-Key` after 2, 4, 8 and 16 seconds.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
   schemas:
     Error:
       type: object
@@ -493,6 +700,63 @@ components:
           properties:
             code: { type: string, example: NOT_FOUND }
             message: { type: string }
+    Job:
+      type: object
+      required: [jobId, status, clientState, attempt, stage, pollAfterMs, createdAt, updatedAt, expiresAt]
+      properties:
+        jobId: { type: string, format: uuid }
+        roomId: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running, succeeded, rejected, failed] }
+        clientState: { type: string, enum: [Analyzing, Succeeded, Rejected, Failed], description: The app state this status maps to. }
+        attempt: { type: integer, minimum: 1, description: Increases with every retry. }
+        stage: { type: string, enum: [queued, analyzing, validating, done], description: For the progress label. }
+        pollAfterMs: { type: integer, description: Milliseconds to wait before the next poll. 0 when the job is finished. }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: The job and its result are deleted after this time. }
+        result: { $ref: '#/components/schemas/AnalysisResult' }
+        rejection:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, enum: [NOT_A_ROOM, TOO_DARK, TOO_BLURRY] }
+            message: { type: string, description: 'Plain-language reason, safe to show to the user.' }
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code: { type: string, enum: [AI_TIMEOUT, AI_RATE_LIMITED, AI_INVALID_OUTPUT, UPSTREAM_ERROR] }
+            message: { type: string }
+            retryable: { type: boolean }
+    AnalysisResult:
+      type: object
+      required: [style, lightLevel, palette, detectedObjects, quality, disclaimer, source]
+      properties:
+        style: { $ref: '#/components/schemas/Style' }
+        lightLevel: { type: string, enum: [dim, normal, bright] }
+        palette:
+          type: array
+          items: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+          minItems: 1
+          maxItems: 6
+        detectedObjects:
+          type: array
+          items:
+            type: object
+            required: [id, label, category, confidence]
+            properties:
+              id: { type: string, example: o1 }
+              label: { type: string, example: Desk }
+              category: { $ref: '#/components/schemas/Category' }
+              confidence: { type: number, minimum: 0, maximum: 1 }
+        quality:
+          type: object
+          required: [brightness, sharpness]
+          properties:
+            brightness: { type: number, minimum: 0, maximum: 1 }
+            sharpness: { type: number, minimum: 0, maximum: 1 }
+        disclaimer: { type: string }
+        source: { type: string, enum: [mock, gemini], description: Which provider produced the result. }
     Category:
       type: string
       enum: [bed, mattress, wardrobe, desk, chair, shelf, lamp, rug, curtain, storage, mirror, table]
