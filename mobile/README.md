@@ -22,6 +22,13 @@ mobile/
 ```
 
 ## 2. Cấu hình môi trường
+
+Tạo file `.env` (hoặc truyền biến khi chạy Expo):
+
+```env
+EXPO_PUBLIC_API_BASE_URL=http://localhost:3000
+```
+
 * Khi chạy backend local (`server.js` cổng `3000`), trỏ `EXPO_PUBLIC_API_BASE_URL` sang IP LAN của máy (ví dụ `http://192.168.x.x:3000`) để Expo Go trên điện thoại truy cập được.
 * Với Render free tier, lần gọi `GET /health` đầu sau khi ngủ có thể mất 30–60 giây để wake-up.
 
