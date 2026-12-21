@@ -6,8 +6,10 @@ export type FlowEvent =
     | { type: 'REQUEST_CONSENT' }
     | { type: 'ACCEPT_CONSENT'; timestamp?: string }
     | { type: 'REVOKE_CONSENT' }
+    | { type: 'SET_BOOT_ID'; bootId: string }
     | { type: 'START_UPLOAD'; idempotencyKey?: string }
-    | { type: 'UPLOAD_SUCCESS'; jobId: string }
+    | { type: 'REUPLOAD_LOST_JOB' }
+    | { type: 'UPLOAD_SUCCESS'; jobId: string; bootId?: string | null }
     | { type: 'ANALYSIS_SUCCEEDED' }
     | { type: 'ANALYSIS_FAILED'; errorMessage?: string }
     | { type: 'ANALYSIS_REJECTED'; reason?: string }
@@ -23,23 +25,67 @@ export interface TransitionResult {
 }
 
 const ALLOWED_TRANSITIONS: Record<FlowStep, ReadonlySet<FlowEvent['type']>> = {
-    Editing: new Set(['IMAGE_SET', 'IMAGE_MISSING', 'REQUEST_CONSENT', 'ACCEPT_CONSENT', 'PAUSE_FLOW']),
-    ConsentPending: new Set(['IMAGE_SET', 'IMAGE_MISSING', 'ACCEPT_CONSENT', 'RESET_TO_EDITING', 'PAUSE_FLOW']),
-    Ready: new Set(['IMAGE_SET', 'IMAGE_MISSING', 'REVOKE_CONSENT', 'START_UPLOAD', 'RESET_TO_EDITING', 'PAUSE_FLOW']),
-    Uploading: new Set(['UPLOAD_SUCCESS', 'ANALYSIS_FAILED', 'ANALYSIS_REJECTED', 'PAUSE_FLOW']),
-    Analyzing: new Set(['ANALYSIS_SUCCEEDED', 'ANALYSIS_FAILED', 'ANALYSIS_REJECTED', 'PAUSE_FLOW']),
-    Succeeded: new Set(['RESET_TO_EDITING', 'IMAGE_SET']),
-    Failed: new Set(['RETRY_UPLOAD', 'START_UPLOAD', 'RESET_TO_EDITING', 'IMAGE_SET', 'PAUSE_FLOW']),
-    Rejected: new Set(['RESET_TO_EDITING', 'REQUEST_CONSENT', 'IMAGE_SET', 'PAUSE_FLOW']),
-    Paused: new Set(['RESUME_FLOW', 'RESET_TO_EDITING', 'IMAGE_SET']),
+    Editing: new Set([
+        'IMAGE_SET',
+        'IMAGE_MISSING',
+        'REQUEST_CONSENT',
+        'ACCEPT_CONSENT',
+        'SET_BOOT_ID',
+        'PAUSE_FLOW',
+    ]),
+    ConsentPending: new Set([
+        'IMAGE_SET',
+        'IMAGE_MISSING',
+        'ACCEPT_CONSENT',
+        'SET_BOOT_ID',
+        'RESET_TO_EDITING',
+        'PAUSE_FLOW',
+    ]),
+    Ready: new Set([
+        'IMAGE_SET',
+        'IMAGE_MISSING',
+        'REVOKE_CONSENT',
+        'SET_BOOT_ID',
+        'START_UPLOAD',
+        'RESET_TO_EDITING',
+        'PAUSE_FLOW',
+    ]),
+    Uploading: new Set([
+        'UPLOAD_SUCCESS',
+        'ANALYSIS_FAILED',
+        'ANALYSIS_REJECTED',
+        'SET_BOOT_ID',
+        'PAUSE_FLOW',
+    ]),
+    Analyzing: new Set([
+        'ANALYSIS_SUCCEEDED',
+        'ANALYSIS_FAILED',
+        'ANALYSIS_REJECTED',
+        'REUPLOAD_LOST_JOB',
+        'SET_BOOT_ID',
+        'PAUSE_FLOW',
+    ]),
+    Succeeded: new Set(['RESET_TO_EDITING', 'IMAGE_SET', 'SET_BOOT_ID']),
+    Failed: new Set([
+        'RETRY_UPLOAD',
+        'START_UPLOAD',
+        'REUPLOAD_LOST_JOB',
+        'RESET_TO_EDITING',
+        'IMAGE_SET',
+        'SET_BOOT_ID',
+        'PAUSE_FLOW',
+    ]),
+    Rejected: new Set(['RESET_TO_EDITING', 'REQUEST_CONSENT', 'IMAGE_SET', 'SET_BOOT_ID', 'PAUSE_FLOW']),
+    Paused: new Set(['RESUME_FLOW', 'REUPLOAD_LOST_JOB', 'RESET_TO_EDITING', 'IMAGE_SET', 'SET_BOOT_ID']),
 };
 
 function createIdempotencyKey(draftId: string): string {
-    return `${draftId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const safeDraft = draftId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20) || 'draft';
+    const rand = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    return `${safeDraft}_${rand}`.slice(0, 64);
 }
 
 export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionResult {
-    // Khóa cứng double-tap / gọi trùng khi đang Uploading hoặc đã có jobId đang chạy
     if (event.type === 'START_UPLOAD' && draft.step === 'Uploading') {
         return { draft, accepted: false, reason: 'ALREADY_UPLOADING' };
     }
@@ -62,10 +108,10 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
                     ...draft,
                     imageUri: event.imageUri,
                     imageMissing: false,
-                    // Đổi ảnh phải bắt xác nhận consent lại từ đầu
                     consentAccepted: false,
                     consentTimestamp: null,
                     jobId: null,
+                    bootId: null,
                     idempotencyKey: null,
                     step: 'ConsentPending',
                     updatedAt: now,
@@ -92,11 +138,7 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
             }
             return {
                 accepted: true,
-                draft: {
-                    ...draft,
-                    step: 'ConsentPending',
-                    updatedAt: now,
-                },
+                draft: { ...draft, step: 'ConsentPending', updatedAt: now },
             };
 
         case 'ACCEPT_CONSENT':
@@ -126,12 +168,32 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
                 },
             };
 
+        case 'SET_BOOT_ID': {
+            const bootChanged = Boolean(draft.bootId && event.bootId && draft.bootId !== event.bootId);
+            return {
+                accepted: true,
+                draft: {
+                    ...draft,
+                    bootId: event.bootId,
+                    // Server restart làm mất job in-memory -> clear jobId để lần gửi sau dùng lại idempotencyKey
+                    jobId: bootChanged ? null : draft.jobId,
+                    step:
+                        bootChanged && draft.step === 'Analyzing'
+                            ? draft.consentAccepted
+                                ? 'Ready'
+                                : 'ConsentPending'
+                            : draft.step,
+                    updatedAt: now,
+                },
+            };
+        }
+
         case 'START_UPLOAD':
         case 'RETRY_UPLOAD': {
             if (!draft.imageUri || draft.imageMissing) {
                 return { draft, accepted: false, reason: 'MISSING_IMAGE' };
             }
-            if (!draft.consentAccepted) {
+            if (!draft.consentAccepted || !draft.consentTimestamp) {
                 return {
                     accepted: false,
                     reason: 'CONSENT_REQUIRED',
@@ -152,12 +214,28 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
             };
         }
 
+        case 'REUPLOAD_LOST_JOB':
+            if (!draft.imageUri || draft.imageMissing) {
+                return { draft, accepted: false, reason: 'MISSING_IMAGE' };
+            }
+            return {
+                accepted: true,
+                draft: {
+                    ...draft,
+                    jobId: null,
+                    idempotencyKey: draft.idempotencyKey ?? createIdempotencyKey(draft.draftId),
+                    step: draft.consentAccepted ? 'Ready' : 'ConsentPending',
+                    updatedAt: now,
+                },
+            };
+
         case 'UPLOAD_SUCCESS':
             return {
                 accepted: true,
                 draft: {
                     ...draft,
                     jobId: event.jobId,
+                    bootId: event.bootId ?? draft.bootId,
                     step: 'Analyzing',
                     updatedAt: now,
                 },
@@ -166,21 +244,13 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
         case 'ANALYSIS_SUCCEEDED':
             return {
                 accepted: true,
-                draft: {
-                    ...draft,
-                    step: 'Succeeded',
-                    updatedAt: now,
-                },
+                draft: { ...draft, step: 'Succeeded', updatedAt: now },
             };
 
         case 'ANALYSIS_FAILED':
             return {
                 accepted: true,
-                draft: {
-                    ...draft,
-                    step: 'Failed',
-                    updatedAt: now,
-                },
+                draft: { ...draft, step: 'Failed', updatedAt: now },
             };
 
         case 'ANALYSIS_REJECTED':
@@ -188,6 +258,8 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
                 accepted: true,
                 draft: {
                     ...draft,
+                    jobId: null,
+                    idempotencyKey: null,
                     step: 'Rejected',
                     updatedAt: now,
                 },
@@ -196,11 +268,7 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
         case 'PAUSE_FLOW':
             return {
                 accepted: true,
-                draft: {
-                    ...draft,
-                    step: 'Paused',
-                    updatedAt: now,
-                },
+                draft: { ...draft, step: 'Paused', updatedAt: now },
             };
 
         case 'RESUME_FLOW':

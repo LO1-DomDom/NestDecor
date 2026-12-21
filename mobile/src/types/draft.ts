@@ -13,6 +13,7 @@ export type DecorAction = 'keep' | 'replace' | 'add';
 
 export interface RoomDraft {
     draftId: string;
+    deviceId: string;
     imageUri: string | null;
     imageMissing: boolean;
     consentAccepted: boolean;
@@ -20,18 +21,23 @@ export interface RoomDraft {
     budget: number | null;
     minItems: number | null;
     maxItems: number | null;
-    style: string;
+    style: string; // 'auto' | 'minimalism' | 'scandinavian' | 'vintage'
     prompt: string;
     keepReplaceAdd: Record<string, DecorAction>;
     step: FlowStep;
     jobId: string | null;
+    bootId: string | null;
     idempotencyKey: string | null;
     updatedAt: string;
 }
 
-export function createEmptyDraft(draftId = `draft_${Date.now()}`): RoomDraft {
+export function createEmptyDraft(
+    draftId = `draft_${Date.now()}`,
+    deviceId = `device_${Date.now().toString(36)}`
+): RoomDraft {
     return {
         draftId,
+        deviceId,
         imageUri: null,
         imageMissing: false,
         consentAccepted: false,
@@ -39,11 +45,12 @@ export function createEmptyDraft(draftId = `draft_${Date.now()}`): RoomDraft {
         budget: null,
         minItems: null,
         maxItems: null,
-        style: '',
+        style: 'auto',
         prompt: '',
         keepReplaceAdd: {},
         step: 'Editing',
         jobId: null,
+        bootId: null,
         idempotencyKey: null,
         updatedAt: new Date().toISOString(),
     };
