@@ -30,6 +30,7 @@ import { useDraftAutoSave } from './src/hooks/useDraftAutoSave';
 import { useRoomFlow } from './src/hooks/useRoomFlow';
 import { useJobPoller } from './src/hooks/useJobPoller';
 import { transitionDraft } from './src/state/flowMachine';
+import { initMonitoring, loadConfig, track, wrapRootComponent } from './src/monitoring';
 
 const DEBUG_SCENARIOS = [
   '',
@@ -42,15 +43,19 @@ const DEBUG_SCENARIOS = [
   'http_504',
 ];
 
-export default function App() {
+function App() {
   const [bootLoaded, setBootLoaded] = useState(false);
   const [serverWarming, setServerWarming] = useState(false);
   const [debugScenario, setDebugScenario] = useState('');
   const [logText, setLogText] = useState('Ready');
 
-  const { draft, setDraft, dispatch, triggerUpload, isUploadLocked } = useRoomFlow(
+  const { draft, setDraft, dispatch, triggerUpload, isUploadLocked, telemetry } = useRoomFlow(
     createEmptyDraft()
   );
+
+  useEffect(() => {
+    void initMonitoring();
+  }, []);
 
   const latestDraftRef = useRef<RoomDraft>(draft);
   latestDraftRef.current = draft;
@@ -66,6 +71,7 @@ export default function App() {
         if (!active) return;
         if (restored) {
           setDraft(restored);
+          track('draft_restored', { step: restored.step, image_missing: restored.imageMissing });
           setLogText(
             `Restored: step=${restored.step}, missing=${restored.imageMissing}, jobId=${restored.jobId ?? '-'}`
           );
@@ -98,6 +104,7 @@ export default function App() {
         setDraft((prev) => {
           const res = transitionDraft(prev, { type: 'SET_BOOT_ID', bootId: health.bootId });
           if (prev.bootId && prev.bootId !== health.bootId && prev.jobId) {
+            track('server_restart_detected');
             setLogText(
               'Server restarted (bootId changed) -> cleared stale jobId, will re-send with same key'
             );
@@ -126,6 +133,7 @@ export default function App() {
     step: draft.step,
     enabled: bootLoaded,
     onStatus: (res) => {
+      telemetry.onPoll();
       setLogText(`Poll ${res.jobId}: ${res.status} (stage=${res.stage}, attempt=${res.attempt})`);
     },
     onSucceeded: async (res) => {
@@ -135,13 +143,13 @@ export default function App() {
       setLogText(`Succeeded: ${res.jobId}`);
     },
     onFailed: async (res) => {
-      dispatch({ type: 'ANALYSIS_FAILED' });
+      dispatch({ type: 'ANALYSIS_FAILED', errorMessage: res.error?.code });
       const next: RoomDraft = { ...latestDraftRef.current, step: 'Failed' };
       await saveDraftJson(next);
       setLogText(`Failed (${res.error?.code ?? 'ERR'}): ${res.error?.message ?? 'unknown'}`);
     },
     onRejected: async (res) => {
-      dispatch({ type: 'ANALYSIS_REJECTED' });
+      dispatch({ type: 'ANALYSIS_REJECTED', reason: res.rejection?.code });
       const next: RoomDraft = {
         ...latestDraftRef.current,
         jobId: null,
@@ -474,3 +482,5 @@ const styles = StyleSheet.create({
   logBox: { backgroundColor: '#181818', padding: 12, borderRadius: 8, marginTop: 4 },
   logText: { color: '#9ae6b4', fontSize: 12 },
 });
+
+export default wrapRootComponent(App, loadConfig());
