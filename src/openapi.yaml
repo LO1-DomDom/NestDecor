@@ -50,7 +50,7 @@ info:
 
     **Cold start and lost jobs.** Jobs live in memory for 24 hours and do not survive a restart. `GET /api/analysis-jobs/{jobId}` then returns `404 JOB_NOT_FOUND`: the app re-sends `POST` with the **same** key and photo (safe, because the key is also gone and a new job is created).
 
-    **Testing failures.** While `ENABLE_DEBUG_SCENARIOS` is not `false`, the header `X-Debug-Scenario` forces an outcome: `ok`, `slow`, `ai_timeout`, `ai_rate_limited`, `ai_invalid_output`, `upstream_error`, `rejected_dark`, `rejected_blurry`, `rejected_not_room`, and (on `POST` only) `http_429`, `http_503`, `http_504`. The current analysis provider is a deterministic **mock**; the contract does not change when Gemini is plugged in.
+    **Testing failures.** While `ENABLE_DEBUG_SCENARIOS` is not `false`, the header `X-Debug-Scenario` forces an outcome: `ok`, `slow`, `ai_timeout`, `ai_rate_limited`, `ai_invalid_output`, `upstream_error`, `rejected_dark`, `rejected_blurry`, `rejected_not_room`, and (on `POST` only) `http_429`, `http_503`, `http_504`. The default provider is a deterministic **mock**. In live mode debug headers are ignored. Gemini and SerpAPI produce result.plan with up to 12 categories.
 
     ### Room fit rule
     An item `fitsRoom` when its floor footprint (`widthCm x depthCm`) is at most **25 %** of the room floor area, and its longest side is at most **80 %** of the room's longer wall.
@@ -492,6 +492,7 @@ paths:
                 maxItems: { type: string, pattern: '^[0-9]{1,2}$', example: '6', description: 'Most items to buy, 1 to 20, not less than minItems.' }
                 style: { type: string, enum: [auto, minimalism, scandinavian, vintage], default: auto }
                 prompt: { type: string, maxLength: 500, description: Free text wishes from the user. }
+                excludeItems: { type: string, maxLength: 300, description: Comma-separated categories to skip. }
                 keepItems: { type: string, maxLength: 300, description: 'Comma-separated items to keep, for example `bed,desk`.' }
                 replaceItems: { type: string, maxLength: 300, description: Comma-separated items to replace. }
                 addItems: { type: string, maxLength: 300, description: Comma-separated items to add. }
@@ -700,6 +701,35 @@ components:
           properties:
             code: { type: string, example: NOT_FOUND }
             message: { type: string }
+    AnalysisProgress:
+      type: object
+      description: Latest snapshot of the current iterative attempt. Present after room analysis until completion.
+      additionalProperties: false
+      required: [phase, groups, budgetVnd, remainingVnd, skipped, chosen]
+      properties:
+        phase: { type: string, enum: [planning, searching, comparing, placing] }
+        groups: { type: array, items: { type: string }, minItems: 1, maxItems: 12 }
+        round: { type: integer, minimum: 1 }
+        attempt: { type: integer, minimum: 1, maximum: 2 }
+        category: { type: string }
+        finished: { type: integer, minimum: 0 }
+        searches: { type: integer, minimum: 1 }
+        candidates: { type: integer, minimum: 0 }
+        budgetVnd: { type: integer, minimum: 1 }
+        remainingVnd: { type: integer, minimum: 0 }
+        skipped: { type: array, items: { type: string } }
+        chosen:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, category, title, priceVnd]
+            properties:
+              id: { type: string }
+              category: { type: string }
+              title: { type: string }
+              priceVnd: { type: integer, minimum: 1 }
+              imageUrl: { type: string }
     Job:
       type: object
       required: [jobId, status, clientState, attempt, stage, pollAfterMs, createdAt, updatedAt, expiresAt]
@@ -709,7 +739,9 @@ components:
         status: { type: string, enum: [queued, running, succeeded, rejected, failed] }
         clientState: { type: string, enum: [Analyzing, Succeeded, Rejected, Failed], description: The app state this status maps to. }
         attempt: { type: integer, minimum: 1, description: Increases with every retry. }
-        stage: { type: string, enum: [queued, analyzing, validating, done], description: For the progress label. }
+        stage: { type: string, enum: [queued, analyzing, searching, optimizing, evaluating, validating, done], description: For the progress label. }
+        progress: { $ref: '#/components/schemas/AnalysisProgress' }
+        elapsedMs: { type: integer, minimum: 0, description: Elapsed milliseconds of this non-terminal attempt. }
         pollAfterMs: { type: integer, description: Milliseconds to wait before the next poll. 0 when the job is finished. }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
@@ -725,7 +757,7 @@ components:
           type: object
           required: [code, message, retryable]
           properties:
-            code: { type: string, enum: [AI_TIMEOUT, AI_RATE_LIMITED, AI_INVALID_OUTPUT, UPSTREAM_ERROR] }
+            code: { type: string, enum: [AI_TIMEOUT, AI_RATE_LIMITED, AI_INVALID_OUTPUT, UPSTREAM_ERROR, BUDGET_INFEASIBLE, ITEM_COUNT_INFEASIBLE, REQUIRED_PRODUCT_UNAVAILABLE, NO_SUITABLE_BUNDLE, INVALID_IMAGE, UNSUPPORTED_CATEGORY, INVALID_PREFERENCES] }
             message: { type: string }
             retryable: { type: boolean }
     AnalysisResult:
@@ -756,6 +788,37 @@ components:
             brightness: { type: number, minimum: 0, maximum: 1 }
             sharpness: { type: number, minimum: 0, maximum: 1 }
         disclaimer: { type: string }
+        roomSummary: { type: string }
+        needs: { type: array, items: { type: object } }
+        plan:
+          type: object
+          description: Live only. Up to 12 distinct shopping categories. IDs are separate from the static catalog.
+          required: [selectedBundleId, summary, totalVnd, budgetVnd, items, warnings]
+          properties:
+            selectedBundleId: { type: string }
+            summary: { type: string }
+            totalVnd: { type: integer }
+            budgetVnd: { type: integer }
+            warnings: { type: array, items: { type: string } }
+            items:
+              type: array
+              items:
+                type: object
+                required: [id, title, priceVnd, productUrl, placement]
+                properties:
+                  id: { type: string }
+                  title: { type: string }
+                  priceVnd: { type: integer }
+                  productUrl: { type: string }
+                  imageUrl: { type: string }
+                  alternatives: { type: array, maxItems: 5, items: { type: object }, description: Other offers for the same need. Optional fit explains the match. Recalculate the total before swapping because it may exceed budget. }
+                  placement:
+                    type: object
+                    properties:
+                      anchorX: { type: number, nullable: true }
+                      anchorY: { type: number, nullable: true }
+                      placementHint: { type: string }
+                      status: { type: string, enum: [suggested, uncertain] }
         source: { type: string, enum: [mock, gemini], description: Which provider produced the result. }
     Category:
       type: string

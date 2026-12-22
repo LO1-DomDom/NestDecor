@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "mobile",
+    "name": "NestDecor",
     "slug": "mobile",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,6 +20,19 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      "expo-font",
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Chụp ảnh phòng để tạo phương án trang trí.",
+          "photosPermission": "Chọn ảnh phòng để tạo phương án trang trí.",
+          "microphonePermission": false
+        }
+      ]
+    ],
+    "scheme": "nestdecor"
   }
 }

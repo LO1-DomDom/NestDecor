@@ -1,486 +1,826 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  SafeAreaView,
-  ScrollView,
   View,
   Text,
-  TextInput,
-  TouchableOpacity,
+  Pressable,
+  ScrollView,
   Image,
-  StyleSheet,
+  ImageBackground,
+  ActivityIndicator,
+  BackHandler,
   Platform,
-  StatusBar,
+  Linking,
+  KeyboardAvoidingView,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
-import * as FileSystem from 'expo-file-system/legacy';
+import { useRouter, useLocalSearchParams } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import * as Picker from 'expo-image-picker';
+import NetInfo from '@react-native-community/netinfo';
+import Feather from '@expo/vector-icons/Feather';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useRoomFlow } from './src/hooks/useRoomFlow';
+import { useJobPoller } from './src/hooks/useJobPoller';
+import { useDraftAutoSave } from './src/hooks/useDraftAutoSave';
 import { createEmptyDraft, RoomDraft } from './src/types/draft';
+import { Saved, Result, cost, money } from './src/types/plan';
 import {
-  clearDraftAndImage,
-  copyImageToDrafts,
   loadDraftWithCheck,
   saveDraftJson,
+  discardUnusedImage,
 } from './src/services/draftStorage';
+import { preparePhoto } from './src/services/photos';
 import {
+  API_BASE_URL,
   ApiRequestError,
-  fetchHealth,
+  JobStatusResponse,
   retryAnalysisJob,
   uploadRoomJob,
 } from './src/services/analysisApi';
-import { useDraftAutoSave } from './src/hooks/useDraftAutoSave';
-import { useRoomFlow } from './src/hooks/useRoomFlow';
-import { useJobPoller } from './src/hooks/useJobPoller';
 import { transitionDraft } from './src/state/flowMachine';
-import { initMonitoring, loadConfig, track, wrapRootComponent } from './src/monitoring';
+import {
+  Button,
+  green,
+  hero,
+  ink,
+  Link,
+  mint,
+  muted,
+  paper,
+  s,
+  Styles,
+} from './src/ui/kit';
+import Plan from './src/ui/Plan';
+import Progress, { statusText } from './src/ui/Progress';
+import Form from './src/ui/Form';
+import { initMonitoring, loadConfig, track, wrapRootComponent, MonitoringDebugPanel } from './src/monitoring';
 
-const DEBUG_SCENARIOS = [
-  '',
-  'ok',
-  'slow',
-  'rejected_dark',
-  'ai_timeout',
-  'http_429',
-  'http_503',
-  'http_504',
-];
-
+const storage = 'nestdecor.saved.v1';
+function empty(deviceId?: string): RoomDraft {
+  return {
+    ...createEmptyDraft(undefined, deviceId),
+    budget: 3000000,
+    minItems: 4,
+    maxItems: 6,
+    style: 'minimalism',
+  };
+}
+function message(e: unknown) {
+  if (e instanceof Error && e.message === 'DRAFT_STORAGE')
+    return 'Không lưu được bản nháp. Hãy kiểm tra dung lượng.';
+  if (e instanceof ApiRequestError)
+    return e.status === 429
+      ? 'Đã gửi nhiều yêu cầu. Vui lòng đợi rồi thử lại.'
+      : e.message;
+  return 'Không kết nối được máy chủ. Kiểm tra mạng và địa chỉ API.';
+}
 function App() {
-  const [bootLoaded, setBootLoaded] = useState(false);
-  const [serverWarming, setServerWarming] = useState(false);
-  const [debugScenario, setDebugScenario] = useState('');
-  const [logText, setLogText] = useState('Ready');
-
-  const { draft, setDraft, dispatch, triggerUpload, isUploadLocked, telemetry } = useRoomFlow(
-    createEmptyDraft()
-  );
-
+  const router = useRouter();
+  const { tab } = useLocalSearchParams<{ tab?: string }>();
+  const screen = tab === 'saved' ? 'saved' : tab === 'room' ? 'room' : 'home';
+  const { draft: d, setDraft, triggerUpload, dispatch, telemetry } = useRoomFlow(empty());
+  const resultSeen = useRef<string | null>(null);
+  const interrupted = useRef(false);
+  const [monitorPanel, setMonitorPanel] = useState(false);
+  const monitoringDebug = __DEV__ || process.env.EXPO_PUBLIC_MONITORING_DEBUG === 'true';
+  useEffect(() => { void initMonitoring().catch(() => {}); }, []);
+  const [loaded, load] = useState(false),
+    [offline, network] = useState(false),
+    [lastJob, setLastJob] = useState<JobStatusResponse>();
+  const job = lastJob?.jobId === d.jobId ? lastJob : undefined;
+  const [busy, wait] = useState(false),
+    lock = useRef(false),
+    scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const [notice, tell] = useState(''),
+    [denied, deny] = useState(false),
+    [saved, setSaved] = useState<Saved[]>([]);
+  const [opened, open] = useState<Saved | null>(null),
+    [choosing, choose] = useState(false);
+  const [fresh, setFresh] = useState(false);
+  const [savedError, saveError] = useState(false);
+  const running = d.step === 'Uploading' || d.step === 'Analyzing';
+  const go = (next: string) => {
+    router.setParams({ tab: next });
+    open(null);
+    setFresh(false);
+    choose(false);
+    tell('');
+    deny(false);
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  };
+  function back() {
+    if (opened) {
+      open(null);
+      tell('');
+    } else if (choosing && d.imageUri) {
+      choose(false);
+      setFresh(false);
+    } else go('home');
+  }
   useEffect(() => {
-    void initMonitoring();
+    const handler = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (busy) return true;
+      if (screen === 'home') return false;
+      back();
+      return true;
+    });
+    return () => handler.remove();
+  });
+  useEffect(() => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const refresh = () => network(window.navigator.onLine === false);
+      refresh();
+      window.addEventListener('online', refresh);
+      window.addEventListener('offline', refresh);
+      return () => {
+        window.removeEventListener('online', refresh);
+        window.removeEventListener('offline', refresh);
+      };
+    }
+    return NetInfo.addEventListener((n) =>
+      network(n.isConnected === false || n.isInternetReachable === false),
+    );
   }, []);
-
-  const latestDraftRef = useRef<RoomDraft>(draft);
-  latestDraftRef.current = draft;
-
-  useDraftAutoSave(bootLoaded ? draft : null, 400);
-
-  // 1. Khôi phục draft & kiểm tra file ảnh
   useEffect(() => {
     let active = true;
-    (async () => {
+    async function init() {
       try {
-        const restored = await loadDraftWithCheck();
-        if (!active) return;
-        if (restored) {
+        const old = await loadDraftWithCheck();
+        if (old && active) {
+          let restored = { ...empty(old.deviceId), ...old };
+          if (
+            old.step === 'Uploading' ||
+            old.step === 'Paused' ||
+            (old.step === 'Succeeded' && !old.result)
+          ) {
+            restored = {
+              ...restored,
+              step: old.jobId
+                ? 'Analyzing'
+                : old.consentAccepted
+                  ? 'Ready'
+                  : 'Editing',
+            };
+          }
+          if (!old.imageUri && !old.jobId) restored.step = 'Editing';
+          if (restored.step === 'Ready' && !restored.consentAccepted)
+            restored.step = 'ConsentPending';
           setDraft(restored);
           track('draft_restored', { step: restored.step, image_missing: restored.imageMissing });
-          setLogText(
-            `Restored: step=${restored.step}, missing=${restored.imageMissing}, jobId=${restored.jobId ?? '-'}`
-          );
-        } else {
-          setLogText('No draft found');
         }
-      } catch (err) {
-        if (!active) return;
-        setLogText(`Restore error: ${String(err)}`);
-      } finally {
-        if (active) setBootLoaded(true);
+      } catch {
+        if (active) tell('Không đọc được bản nháp. Hãy chọn lại ảnh.');
       }
-    })();
+      try {
+        const data = await AsyncStorage.getItem(storage);
+        if (active && data) {
+          const list = JSON.parse(data);
+          if (!Array.isArray(list)) throw Error();
+          setSaved(list);
+        }
+      } catch {
+        if (active) saveError(true);
+      }
+      if (active) load(true);
+    }
+    void init();
     return () => {
       active = false;
     };
   }, [setDraft]);
-
-  // 2. Warm-up GET /health & phát hiện bootId đổi (cold start / restart)
-  useEffect(() => {
-    if (!bootLoaded) return;
-    let active = true;
-    const slowTimer = setTimeout(() => {
-      if (active) setServerWarming(true);
-    }, 3000);
-
-    fetchHealth()
-      .then((health) => {
-        if (!active || !health.bootId) return;
-        setDraft((prev) => {
-          const res = transitionDraft(prev, { type: 'SET_BOOT_ID', bootId: health.bootId });
-          if (prev.bootId && prev.bootId !== health.bootId && prev.jobId) {
-            track('server_restart_detected');
-            setLogText(
-              'Server restarted (bootId changed) -> cleared stale jobId, will re-send with same key'
-            );
-          }
-          return res.draft;
-        });
-      })
-      .catch(() => {
-        // Không chặn người dùng nhập form khi đang wake-up
-      })
-      .finally(() => {
-        clearTimeout(slowTimer);
-        if (active) setServerWarming(false);
-      });
-
-    return () => {
-      active = false;
-      clearTimeout(slowTimer);
-    };
-  }, [bootLoaded, setDraft]);
-
-  // 3. Poll jobId theo foreground + backoff
-  const { isPolling, isForeground, attempt, lastError } = useJobPoller({
-    jobId: draft.jobId,
-    deviceId: draft.deviceId,
-    step: draft.step,
-    enabled: bootLoaded,
-    onStatus: (res) => {
-      telemetry.onPoll();
-      setLogText(`Poll ${res.jobId}: ${res.status} (stage=${res.stage}, attempt=${res.attempt})`);
-    },
-    onSucceeded: async (res) => {
-      dispatch({ type: 'ANALYSIS_SUCCEEDED' });
-      const next: RoomDraft = { ...latestDraftRef.current, step: 'Succeeded' };
-      await saveDraftJson(next);
-      setLogText(`Succeeded: ${res.jobId}`);
-    },
-    onFailed: async (res) => {
-      dispatch({ type: 'ANALYSIS_FAILED', errorMessage: res.error?.code });
-      const next: RoomDraft = { ...latestDraftRef.current, step: 'Failed' };
-      await saveDraftJson(next);
-      setLogText(`Failed (${res.error?.code ?? 'ERR'}): ${res.error?.message ?? 'unknown'}`);
-    },
-    onRejected: async (res) => {
-      dispatch({ type: 'ANALYSIS_REJECTED', reason: res.rejection?.code });
-      const next: RoomDraft = {
-        ...latestDraftRef.current,
-        jobId: null,
-        idempotencyKey: null,
-        step: 'Rejected',
+  useDraftAutoSave(loaded ? d : null, 400, () =>
+    tell('Không lưu được bản nháp. Kiểm tra dung lượng trên máy.'),
+  );
+  const finish = (res: JobStatusResponse) => {
+    setDraft((old) => {
+      if (old.jobId !== res.jobId || old.step !== 'Analyzing') return old;
+      const event = res.status === 'succeeded'
+        ? { type: 'ANALYSIS_SUCCEEDED' as const }
+        : res.status === 'rejected'
+          ? { type: 'ANALYSIS_REJECTED' as const, reason: res.rejection?.code }
+          : { type: 'ANALYSIS_FAILED' as const, errorMessage: res.error?.code };
+      const transition = transitionDraft(old, event);
+      telemetry.onTransition(old, event, transition);
+      const next = transition.draft;
+      return {
+        ...next,
+        result:
+          res.status === 'succeeded' ? (res.result as Result) : old.result,
+        choices: res.status === 'succeeded' ? {} : old.choices,
+        failure:
+          res.status === 'succeeded'
+            ? undefined
+            : (res.error ?? {
+                message: res.rejection?.message ?? 'Không phân tích được ảnh.',
+                retryable: false,
+              }),
       };
-      await saveDraftJson(next);
-      setLogText(
-        `Rejected (${res.rejection?.code ?? 'ERR'}): ${res.rejection?.message ?? 'unknown'}`
-      );
-    },
-    onJobLost: async () => {
-      const recovered = transitionDraft(latestDraftRef.current, { type: 'REUPLOAD_LOST_JOB' }).draft;
-      setDraft(recovered);
-      await saveDraftJson(recovered);
-      setLogText('404 JOB_NOT_FOUND -> ready to re-send POST with same Idempotency-Key');
-    },
-  });
-
-  const handlePickImage = useCallback(async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      setLogText('Media library permission denied');
-      return;
-    }
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      quality: 0.75,
     });
-    if (res.canceled || !res.assets[0]) return;
-
-    try {
-      const savedUri = await copyImageToDrafts(res.assets[0].uri, draft.imageUri);
-      console.log('SAVED_DRAFT_URI:', savedUri);
-      dispatch({ type: 'IMAGE_SET', imageUri: savedUri });
-      setLogText('IMAGE_SET -> consent reset, ConsentPending');
-    } catch (err) {
-      setLogText(`Copy image error: ${String(err)}`);
+    scroll.current?.scrollTo({ y: 0 });
+  };
+  const lost = () => {
+    if (!d.imageUri)
+      setDraft({ ...d, step: 'Editing', jobId: null, idempotencyKey: null });
+    else dispatch({ type: 'REUPLOAD_LOST_JOB' });
+    tell('Phiên xử lý đã hết hạn. Kiểm tra yêu cầu rồi gửi lại.');
+  };
+  const poller = useJobPoller({
+    jobId: d.jobId,
+    deviceId: d.deviceId,
+    step: d.step,
+    enabled: loaded && !offline,
+    onPoll: telemetry.onPoll,
+    onStatus: (r) =>
+      setLastJob(
+        r.status === 'running' || r.status === 'queued' ? r : undefined,
+      ),
+    onSucceeded: finish,
+    onFailed: finish,
+    onRejected: finish,
+    onJobLost: lost,
+  });
+  useEffect(() => {
+    if (!poller.isForeground && running && !interrupted.current) {
+      interrupted.current = true;
+      track('flow_interrupted', { step: d.step });
+    } else if (poller.isForeground && interrupted.current) {
+      interrupted.current = false;
+      track('flow_resumed', { to_step: d.step });
     }
-  }, [dispatch, draft.imageUri]);
-
-  const handleUpload = useCallback(async () => {
+  }, [poller.isForeground, running, d.step]);
+  useEffect(() => {
+    if (loaded && screen === 'room' && d.step === 'Succeeded' && d.result && !choosing && d.jobId && resultSeen.current !== d.jobId) {
+      resultSeen.current = d.jobId;
+      telemetry.onResultViewed();
+    }
+  }, [loaded, screen, d.step, d.result, d.jobId, choosing, telemetry]);
+  async function task(fn: () => Promise<void>) {
+    if (lock.current) return;
+    lock.current = true;
+    wait(true);
+    tell('');
     try {
-      const jobId = await triggerUpload(async (currentDraft) => {
-        const resp = await uploadRoomJob(currentDraft, {
-          debugScenario: debugScenario || undefined,
-        });
-        setLogText(
-          `Uploaded (${resp.replayed ? '200 replay' : '202 new'}) -> ${resp.jobId}`
+      await fn();
+    } catch (e) {
+      tell(message(e));
+    } finally {
+      wait(false);
+      lock.current = false;
+    }
+  }
+  function pick(camera: boolean) {
+    void task(async () => {
+      try {
+        if (
+          camera &&
+          Platform.OS !== 'web' &&
+          !(await Picker.requestCameraPermissionsAsync()).granted
+        ) {
+          deny(true);
+          return;
+        }
+        const selected = await (
+          camera ? Picker.launchCameraAsync : Picker.launchImageLibraryAsync
+        )({ mediaTypes: ['images'], quality: 0.9 });
+        if (selected.canceled) return;
+        const photo = await preparePhoto(selected.assets[0]);
+        const next = transitionDraft(fresh ? empty(d.deviceId) : d, {
+          type: 'IMAGE_SET',
+          imageUri: photo.uri,
+        }).draft;
+        const value = {
+          ...next,
+          ratio: photo.ratio,
+          result: undefined,
+          failure: undefined,
+          choices: {},
+          excluded: [],
+          keepReplaceAdd: {},
+        };
+        await saveDraftJson(value);
+        setDraft(value);
+        track('photo_selected', { step: d.step });
+        choose(false);
+        setFresh(false);
+        deny(false);
+        if (
+          !savedError &&
+          d.imageUri &&
+          !saved.some((v) => v.image === d.imageUri)
+        )
+          void discardUnusedImage(d.imageUri);
+      } catch {
+        tell('Không đọc được ảnh. Thử chọn ảnh JPEG hoặc PNG khác.');
+      }
+    });
+  }
+  function edit(values: Partial<RoomDraft>) {
+    setDraft((old) => ({
+      ...old,
+      ...values,
+      step: old.consentAccepted ? 'Ready' : 'ConsentPending',
+      jobId: null,
+      idempotencyKey: null,
+      failure: undefined,
+      updatedAt: new Date().toISOString(),
+    }));
+  }
+  function submit() {
+    scroll.current?.scrollTo({ y: 0 });
+    if (!API_BASE_URL) {
+      tell('Chưa cấu hình EXPO_PUBLIC_API_BASE_URL trong mobile/.env.');
+      return;
+    }
+    setLastJob(undefined);
+    void task(async () => {
+      if (d.step === 'Failed' && d.jobId) {
+        try {
+          await retryAnalysisJob(d.jobId, d.deviceId);
+          const next: RoomDraft = { ...d, step: 'Analyzing', failure: undefined };
+          telemetry.onTransition(d, { type: 'RETRY_UPLOAD' }, { accepted: true, draft: next });
+          setDraft(next);
+        } catch (e) {
+          if (e instanceof ApiRequestError && e.status === 404) lost();
+          else if (e instanceof ApiRequestError && e.status === 409) {
+            edit({});
+            tell('Hết hạn thử lại. Hãy gửi yêu cầu mới.');
+          } else throw e;
+        }
+      } else await triggerUpload(uploadRoomJob);
+    });
+  }
+  const current: Saved = {
+    id: d.jobId ?? d.draftId,
+    date: d.updatedAt,
+    image: d.imageUri ?? '',
+    ratio: d.ratio || 1.5,
+    result: d.result ?? {},
+    choices: d.choices ?? {},
+  };
+  function store(entry: Saved, remove = false) {
+    void task(async () => {
+      if (savedError) {
+        tell('Không đọc được kho đã lưu. Hãy mở lại ứng dụng.');
+        return;
+      }
+      const next = saved.filter((p) => p.id !== entry.id);
+      if (!remove) next.unshift({ ...entry, date: new Date().toISOString() });
+      try {
+        await AsyncStorage.setItem(storage, JSON.stringify(next));
+        setSaved(next);
+        if (!remove) track('plan_saved');
+        if (remove) {
+          open(null);
+          if (
+            entry.image !== d.imageUri &&
+            !next.some((v) => v.image === entry.image)
+          )
+            void discardUnusedImage(entry.image);
+        }
+        tell(
+          remove ? 'Đã xóa phương án khỏi danh sách.' : 'Đã lưu trên thiết bị.',
         );
-        return { jobId: resp.jobId };
-      });
-      if (!jobId) {
-        setLogText(`Upload blocked (step=${draft.step}, consent=${draft.consentAccepted})`);
+      } catch {
+        tell(
+          'Lưu thất bại. Các chỉnh sửa vẫn còn. Kiểm tra dung lượng rồi thử lại.',
+        );
       }
-    } catch (err) {
-      if (err instanceof ApiRequestError) {
-        console.log('UPLOAD_ERR', err.status, err.code, err.retryAfterMs, err.message);
-        setLogText(`API ${err.status} [${err.code ?? 'ERR'}]: ${err.message}`);
-      } else {
-        console.log('UPLOAD_ERR', err);
-        setLogText(`Upload error: ${String(err)}`);
-      }
-    }
-  }, [debugScenario, draft.consentAccepted, draft.step, triggerUpload]);
-
-  const handleRetryServerJob = useCallback(async () => {
-    if (!draft.jobId) {
-      await handleUpload();
+      scroll.current?.scrollTo({ y: 0 });
+    });
+  }
+  const resume = !!(d.imageUri || d.imageMissing || d.jobId);
+  function start(style?: string) {
+    if (running) {
+      go('room');
       return;
     }
-    try {
-      const job = await retryAnalysisJob(
-        draft.jobId,
-        draft.deviceId,
-        debugScenario || undefined
-      );
-      const next: RoomDraft = { ...draft, step: 'Analyzing', jobId: job.jobId };
-      setDraft(next);
-      await saveDraftJson(next);
-      setLogText(`Retry attempt #${job.attempt} -> Analyzing`);
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.status === 404) {
-        const recovered = transitionDraft(draft, { type: 'REUPLOAD_LOST_JOB' }).draft;
-        setDraft(recovered);
-        await saveDraftJson(recovered);
-        setLogText('Job expired/lost on retry -> re-send POST with same key');
-      } else {
-        setLogText(`Retry error: ${String(err)}`);
-      }
-    }
-  }, [debugScenario, draft, handleUpload, setDraft]);
-
-  const handleSimulateLostFile = useCallback(async () => {
-    if (!draft.imageUri) {
-      setLogText('No imageUri to delete');
-      return;
-    }
-    try {
-      await FileSystem.deleteAsync(draft.imageUri, { idempotent: true });
-      setLogText('Deleted physical file! Now force-close & reopen app.');
-    } catch (err) {
-      setLogText(`Simulate lost file error: ${String(err)}`);
-    }
-  }, [draft.imageUri]);
-
-  const handleClear = useCallback(async () => {
-    await clearDraftAndImage(draft.imageUri);
-    const fresh = createEmptyDraft(undefined, draft.deviceId);
-    setDraft(fresh);
-    await saveDraftJson(fresh);
-    setLogText('Cleared draft & managed image');
-  }, [draft.deviceId, draft.imageUri, setDraft]);
-
-  const canUpload =
-    !isUploadLocked &&
-    draft.step !== 'Uploading' &&
-    draft.step !== 'Analyzing' &&
-    Boolean(draft.imageUri) &&
-    !draft.imageMissing &&
-    draft.consentAccepted;
-
+    if (!resume) setDraft({ ...empty(d.deviceId), style: style ?? d.style });
+    else if (style && d.imageUri) edit({ style });
+    go('room');
+  }
+  const browse = screen !== 'room' && !opened;
+  const failure = d.step === 'Failed' || d.step === 'Rejected';
+  if (!loaded)
+    return (
+      <SafeAreaView style={{ flex: 1, justifyContent: 'center' }}>
+        <ActivityIndicator color={green} />
+      </SafeAreaView>
+    );
   return (
-    <SafeAreaView style={styles.safe}>
-      <ScrollView contentContainerStyle={styles.container}>
-        <Text style={styles.title}>NestDecor — Contract v1.1.0 Test UI</Text>
-        {serverWarming ? (
-          <Text style={styles.warn}>Waking up the server on Render...</Text>
-        ) : null}
-
-        <View style={styles.card}>
-          <Text style={styles.meta}>
-            Step: <Text style={styles.bold}>{draft.step}</Text> | FG: {String(isForeground)} | Poll:{' '}
-            {String(isPolling)} | ErrAttempt: {attempt}
-          </Text>
-          <Text style={styles.meta}>
-            Consent: {String(draft.consentAccepted)} | Missing: {String(draft.imageMissing)}
-          </Text>
-          <Text style={styles.meta}>DeviceId: {draft.deviceId}</Text>
-          <Text style={styles.meta}>BootId: {draft.bootId ?? '-'}</Text>
-          <Text style={styles.meta}>JobId: {draft.jobId ?? '-'}</Text>
-          <Text style={styles.meta}>Idempotency-Key: {draft.idempotencyKey ?? '-'}</Text>
-          {lastError ? <Text style={styles.errText}>LastError: {lastError}</Text> : null}
+    <SafeAreaView style={{ flex: 1, backgroundColor: paper }}>
+      <StatusBar style="dark" />
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={{ flex: 1, alignSelf: 'center', width: '100%', maxWidth: 600 }}
+      >
+        <View style={[s.row, { paddingHorizontal: 20, minHeight: 58 }]}>
+          {browse ? (
+            <>
+              <View
+                style={{ backgroundColor: green, borderRadius: 12, padding: 8 }}
+              >
+                <Feather name="feather" size={20} color="white" />
+              </View>
+              <Pressable
+                style={{ flex: 1 }}
+                onPress={
+                  monitoringDebug
+                    ? () => setMonitorPanel(v => !v)
+                    : undefined
+                }
+              >
+                <Text style={[s.title, { fontSize: 22 }]}>
+                  NestDecor
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityLabel="Đã lưu"
+                accessibilityRole="button"
+                onPress={() => go('saved')}
+                style={{ padding: 11 }}
+              >
+                <Feather name="bookmark" size={22} color={green} />
+              </Pressable>
+            </>
+          ) : (
+            <>
+              <Pressable
+                onPress={back}
+                accessibilityRole="button"
+                accessibilityLabel="Quay lại"
+                style={{ width: 44, height: 44, justifyContent: 'center' }}
+              >
+                <Feather name="arrow-left" size={24} color={ink} />
+              </Pressable>
+              <Text style={[s.title, { flex: 1 }]}>
+                {opened
+                  ? 'Phương án đã lưu'
+                  : d.step === 'Succeeded'
+                    ? 'Kế hoạch của bạn'
+                    : 'Thiết kế phòng'}
+              </Text>
+              <Link text="Trang chủ" onPress={() => go('home')} />
+            </>
+          )}
         </View>
-
-        {draft.imageUri ? (
-          <Image source={{ uri: draft.imageUri }} style={styles.preview} />
-        ) : (
-          <View style={styles.placeholder}>
-            <Text style={styles.placeholderText}>
-              {draft.imageMissing ? 'Ảnh draft đã mất (imageMissing = true)' : 'Chưa có ảnh'}
+        {offline && (
+          <Text
+            style={{
+              backgroundColor: '#FFF0CD',
+              padding: 12,
+              color: '#754300',
+            }}
+          >
+            Đang ngoại tuyến · Bạn vẫn có thể chỉnh bản nháp.
+          </Text>
+        )}
+        <ScrollView
+          ref={scroll}
+          contentContainerStyle={{
+            paddingHorizontal: 20,
+            paddingTop: 10,
+            paddingBottom: 36,
+            gap: 17,
+          }}
+          keyboardShouldPersistTaps="handled"
+        >
+          {monitoringDebug && monitorPanel && <MonitoringDebugPanel />}
+          {!!notice && (
+            <Text accessibilityLiveRegion="polite" style={[s.note, s.label]}>
+              {notice}
             </Text>
+          )}
+          {screen === 'home' ? (
+            <>
+              <View style={{ gap: 4 }}>
+                <Text style={s.h}>Làm mới không gian</Text>
+                <Text style={s.body}>
+                  Từ một bức ảnh đến danh sách đồ vừa túi tiền.
+                </Text>
+              </View>
+              <ImageBackground
+                source={hero}
+                imageStyle={{ borderRadius: 24, width: '100%', height: '100%' }}
+                style={{
+                  width: '100%',
+                  height: 224,
+                  justifyContent: 'space-between',
+                  padding: 16,
+                }}
+              >
+                <View
+                  style={[
+                    s.row,
+                    {
+                      alignSelf: 'flex-start',
+                      paddingVertical: 7,
+                      paddingHorizontal: 12,
+                      borderRadius: 20,
+                      backgroundColor: paper,
+                    },
+                  ]}
+                >
+                  <Feather name="sun" size={15} color={green} />
+                  <Text style={s.small}>GỢI Ý TỪ GEMINI</Text>
+                </View>
+                <Button
+                  icon={running ? 'activity' : 'camera'}
+                  text={
+                    running
+                      ? 'Xem tiến trình'
+                      : resume
+                        ? 'Tiếp tục phòng'
+                        : 'Chụp hoặc chọn ảnh phòng'
+                  }
+                  onPress={() => start()}
+                />
+              </ImageBackground>
+              {resume && (
+                <View style={[s.card, s.row]}>
+                  {d.imageUri && (
+                    <Image source={{ uri: d.imageUri }} style={s.photo} />
+                  )}
+                  <View style={{ flex: 1 }}>
+                    <Text style={s.label}>
+                      {running
+                        ? d.step === 'Uploading'
+                          ? 'Đang gửi ảnh'
+                          : statusText(job)
+                        : d.imageMissing
+                          ? 'Cần chọn lại ảnh'
+                          : d.step === 'Succeeded'
+                            ? 'Kế hoạch gần nhất'
+                            : 'Bản nháp của bạn'}
+                    </Text>
+                    <Text style={s.body}>
+                      {running && job?.progress
+                        ? 'Đã chọn ' +
+                          job.progress.chosen.length +
+                          ' món · Còn ' +
+                          money(job.progress.remainingVnd)
+                        : money(d.budget ?? 0)}
+                    </Text>
+                  </View>
+                  {!running && (
+                    <Link
+                      text="Tạo mới"
+                      onPress={() => {
+                        go('room');
+                        setFresh(true);
+                        choose(true);
+                      }}
+                    />
+                  )}
+                </View>
+              )}
+              <Text style={s.title}>Tìm phong cách của bạn</Text>
+              <Styles value={d.style} onPick={(style) => start(style)} />
+              <View style={[s.row, { justifyContent: 'space-between' }]}>
+                <Text style={s.title}>Phòng đã lưu</Text>
+                <Link text="Xem tất cả" onPress={() => go('saved')} />
+              </View>
+            </>
+          ) : screen === 'saved' && !opened ? (
+            <>
+              <Text style={s.h}>Phòng đã lưu</Text>
+              <Text style={s.body}>Các phương án trên thiết bị này.</Text>
+            </>
+          ) : null}
+          {browse ? (
+            <>
+              {savedError ? (
+                <Text style={s.body}>
+                  Không đọc được dữ liệu trên thiết bị.
+                </Text>
+              ) : !saved.length ? (
+                <View style={[s.card, s.row]}>
+                  <Feather name="bookmark" size={24} color={green} />
+                  <Text style={[s.body, { flex: 1 }]}>
+                    Chưa lưu phương án nào. Nhấn Lưu sau khi chọn được món ưng
+                    ý.
+                  </Text>
+                </View>
+              ) : (
+                saved
+                  .slice(0, screen === 'home' ? 1 : saved.length)
+                  .map((entry) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      key={entry.id}
+                      style={[s.row, s.card]}
+                      onPress={() => {
+                        go('saved');
+                        open(entry);
+                      }}
+                    >
+                      <Image source={{ uri: entry.image }} style={s.photo} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={s.title}>
+                          {money(
+                            cost(entry.result.plan?.items ?? [], entry.choices),
+                          )}
+                        </Text>
+                        <Text style={s.body}>
+                          {new Date(entry.date).toLocaleDateString('vi-VN')}
+                        </Text>
+                      </View>
+                      <Feather name="chevron-right" color={green} size={22} />
+                    </Pressable>
+                  ))
+              )}
+            </>
+          ) : opened ? (
+            <>
+              <Plan
+                key={opened.id}
+                entry={opened}
+                change={open}
+                save={() => store(opened)}
+                waiting={busy}
+              />
+              <Button
+                soft
+                text="Xóa khỏi danh sách đã lưu"
+                onPress={() => store(opened, true)}
+                disabled={busy}
+              />
+            </>
+          ) : running ? (
+            <>
+              <Progress
+                job={job}
+                image={current.image}
+                budget={d.budget ?? 0}
+                uploading={d.step === 'Uploading'}
+                paused={
+                  offline
+                    ? 'Tạm dừng cập nhật đến khi có mạng.'
+                    : poller.lastError
+                      ? 'Mất kết nối. Đang thử lại…'
+                      : undefined
+                }
+              />
+              {poller.attempt >= 3 && (
+                <Button soft text="Dừng theo dõi" onPress={() => edit({})} />
+              )}
+            </>
+          ) : choosing || (!d.imageUri && d.step !== 'Succeeded') ? (
+            <>
+              <Text style={s.h}>
+                {d.imageMissing ? 'Cần chọn lại ảnh' : 'Chọn ảnh phòng'}
+              </Text>
+              <Text style={s.body}>
+                {d.imageMissing
+                  ? 'Ảnh nháp không còn trên máy. Ngân sách và phong cách vẫn được giữ.'
+                  : 'Chụp ngang tầm mắt, đủ sáng và thấy cả sàn lẫn tường.'}
+              </Text>
+              <Image
+                source={hero}
+                style={{ width: '100%', height: 236, borderRadius: 20 }}
+              />
+              {denied && (
+                <View style={s.note}>
+                  <Text style={s.label}>Chưa có quyền camera</Text>
+                  <Text style={s.body}>
+                    Mở cài đặt để cấp quyền hoặc chọn từ thư viện.
+                  </Text>
+                  <Button
+                    soft
+                    text="Mở cài đặt"
+                    onPress={() =>
+                      Linking.openSettings().catch(() =>
+                        tell('Hãy mở cài đặt thiết bị.'),
+                      )
+                    }
+                  />
+                </View>
+              )}
+              <Button
+                icon="camera"
+                text="Chụp ảnh"
+                onPress={() => pick(true)}
+                disabled={busy}
+              />
+              <Button
+                soft
+                icon="image"
+                text="Chọn từ thư viện"
+                onPress={() => pick(false)}
+                disabled={busy}
+              />
+              {busy && <ActivityIndicator color={green} />}
+              {choosing && d.imageUri && (
+                <Text style={s.body}>
+                  Chọn ảnh mới sẽ thay bản nháp hiện tại. Các phương án đã lưu
+                  vẫn còn.
+                </Text>
+              )}
+            </>
+          ) : failure ? (
+            <View style={s.card}>
+              <Text style={s.title}>
+                {d.step === 'Rejected'
+                  ? 'Cần kiểm tra lại ảnh'
+                  : 'Chưa tạo được phương án'}
+              </Text>
+              <Text style={s.body}>
+                {d.failure?.message ?? 'Kiểm tra kết nối mạng và thử lại.'}
+              </Text>
+              {d.step === 'Failed' && d.failure?.retryable !== false && (
+                <Button
+                  text="Thử lại"
+                  disabled={busy || offline}
+                  onPress={submit}
+                />
+              )}
+              <Button soft text="Chỉnh yêu cầu" onPress={() => edit({})} />
+              <Button soft text="Đổi ảnh" onPress={() => choose(true)} />
+            </View>
+          ) : d.step === 'Succeeded' ? (
+            <Plan
+              key={current.id}
+              entry={current}
+              waiting={busy}
+              change={(v) => setDraft({ ...d, choices: v.choices })}
+              save={() => store(current)}
+              editing={() => {
+                if (d.imageUri) edit({});
+                else choose(true);
+                scroll.current?.scrollTo({ y: 0 });
+              }}
+            />
+          ) : (
+            <Form
+              d={d}
+              edit={edit}
+              pick={() => {
+                choose(true);
+                scroll.current?.scrollTo({ y: 0 });
+              }}
+              disabled={busy || offline}
+              toggle={() =>
+                dispatch({
+                  type: d.consentAccepted ? 'REVOKE_CONSENT' : 'ACCEPT_CONSENT',
+                })
+              }
+              send={submit}
+            />
+          )}
+        </ScrollView>
+        {browse && (
+          <View
+            style={[
+              s.row,
+              {
+                borderTopWidth: 1,
+                borderColor: '#E5EAE4',
+                backgroundColor: 'white',
+                padding: 8,
+              },
+            ]}
+          >
+            {(['home', 'room', 'saved'] as const).map((tab, i) => (
+              <Pressable
+                key={tab}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: screen === tab }}
+                style={{
+                  flex: 1,
+                  alignItems: 'center',
+                  paddingVertical: 7,
+                  gap: 4,
+                  borderRadius: 16,
+                  backgroundColor: tab === screen ? mint : 'white',
+                }}
+                onPress={() => (tab === 'room' ? start() : go(tab))}
+              >
+                <Feather
+                  name={
+                    tab === 'home'
+                      ? 'home'
+                      : tab === 'room'
+                        ? 'camera'
+                        : 'bookmark'
+                  }
+                  size={20}
+                  color={screen === tab ? green : muted}
+                />
+                <Text
+                  style={{
+                    color: screen === tab ? green : muted,
+                    fontWeight: '600',
+                    fontSize: 12,
+                  }}
+                >
+                  {['Trang chủ', 'Thiết kế', 'Đã lưu'][i]}
+                </Text>
+              </Pressable>
+            ))}
           </View>
         )}
-
-        <TextInput
-          style={styles.input}
-          placeholder="Budget VND (e.g. 3000000)"
-          placeholderTextColor="#777"
-          keyboardType="numeric"
-          value={draft.budget ? String(draft.budget) : ''}
-          onChangeText={(t) =>
-            setDraft((prev) => ({ ...prev, budget: t ? Number(t.replace(/\D/g, '')) : null }))
-          }
-        />
-
-        <View style={styles.row}>
-          <TextInput
-            style={[styles.input, styles.half]}
-            placeholder="minItems (1-20)"
-            placeholderTextColor="#777"
-            keyboardType="numeric"
-            value={draft.minItems ? String(draft.minItems) : ''}
-            onChangeText={(t) =>
-              setDraft((prev) => ({ ...prev, minItems: t ? Number(t.replace(/\D/g, '')) : null }))
-            }
-          />
-          <TextInput
-            style={[styles.input, styles.half]}
-            placeholder="maxItems (1-20)"
-            placeholderTextColor="#777"
-            keyboardType="numeric"
-            value={draft.maxItems ? String(draft.maxItems) : ''}
-            onChangeText={(t) =>
-              setDraft((prev) => ({ ...prev, maxItems: t ? Number(t.replace(/\D/g, '')) : null }))
-            }
-          />
-        </View>
-
-        <TextInput
-          style={styles.input}
-          placeholder="Style: auto | minimalism | scandinavian | vintage"
-          placeholderTextColor="#777"
-          value={draft.style}
-          onChangeText={(style) => setDraft((prev) => ({ ...prev, style }))}
-        />
-
-        <TextInput
-          style={styles.input}
-          placeholder="Prompt (<= 500 chars)"
-          placeholderTextColor="#777"
-          value={draft.prompt}
-          onChangeText={(prompt) => setDraft((prev) => ({ ...prev, prompt }))}
-        />
-
-        <Text style={styles.meta}>X-Debug-Scenario (test only):</Text>
-        <View style={styles.row}>
-          {DEBUG_SCENARIOS.map((sc) => (
-            <TouchableOpacity
-              key={sc || 'none'}
-              style={[styles.chip, debugScenario === sc && styles.chipActive]}
-              onPress={() => setDebugScenario(sc)}
-            >
-              <Text style={styles.chipText}>{sc || 'off'}</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <View style={styles.row}>
-          <Btn label="Chọn ảnh" onPress={handlePickImage} />
-          <Btn label="Consent OK" onPress={() => dispatch({ type: 'ACCEPT_CONSENT' })} />
-        </View>
-
-        <View style={styles.row}>
-          <Btn
-            label={draft.step === 'Uploading' ? 'Uploading...' : 'Upload'}
-            disabled={!canUpload}
-            onPress={handleUpload}
-          />
-          <Btn
-            label="Retry Job"
-            disabled={draft.step !== 'Failed' || isUploadLocked}
-            onPress={handleRetryServerJob}
-          />
-          <Btn label="Pause" onPress={() => dispatch({ type: 'PAUSE_FLOW' })} />
-          <Btn label="Resume" onPress={() => dispatch({ type: 'RESUME_FLOW' })} />
-        </View>
-
-        <View style={styles.row}>
-          <Btn label="Simulate Lost File" onPress={handleSimulateLostFile} disabled={!draft.imageUri} />
-          <Btn label="Reset" onPress={() => dispatch({ type: 'RESET_TO_EDITING' })} />
-          <Btn label="Xóa Draft" onPress={handleClear} />
-        </View>
-
-        <View style={styles.logBox}>
-          <Text style={styles.logText}>{logText}</Text>
-        </View>
-      </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
-
-function Btn({
-  label,
-  onPress,
-  disabled,
-}: {
-  label: string;
-  onPress: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <TouchableOpacity
-      style={[styles.btn, disabled && styles.btnDisabled]}
-      onPress={onPress}
-      disabled={disabled}
-    >
-      <Text style={styles.btnText}>{label}</Text>
-    </TouchableOpacity>
-  );
-}
-
-const styles = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: '#111',
-    paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight ?? 24 : 0,
-  },
-  container: { padding: 16, gap: 10 },
-  title: { color: '#fff', fontSize: 18, fontWeight: '700' },
-  warn: { color: '#fbd38d', fontSize: 12 },
-  card: {
-    backgroundColor: '#181818',
-    padding: 12,
-    borderRadius: 8,
-    gap: 4,
-    borderWidth: 1,
-    borderColor: '#2c2c2c',
-  },
-  meta: { color: '#ccc', fontSize: 12 },
-  bold: { color: '#ffd166', fontWeight: '700' },
-  errText: { color: '#fc8181', fontSize: 12 },
-  preview: { width: '100%', height: 190, borderRadius: 8, backgroundColor: '#222' },
-  placeholder: {
-    height: 130,
-    borderRadius: 8,
-    backgroundColor: '#222',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  placeholderText: { color: '#aaa', fontSize: 13 },
-  input: {
-    backgroundColor: '#1e1e1e',
-    color: '#fff',
-    borderWidth: 1,
-    borderColor: '#444',
-    borderRadius: 8,
-    padding: 10,
-  },
-  half: { flex: 1, minWidth: 120 },
-  row: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
-  chip: {
-    backgroundColor: '#222',
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#444',
-  },
-  chipActive: { backgroundColor: '#744210', borderColor: '#f6ad55' },
-  chipText: { color: '#fff', fontSize: 11 },
-  btn: {
-    backgroundColor: '#2b6cb0',
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-  },
-  btnDisabled: { backgroundColor: '#555', opacity: 0.6 },
-  btnText: { color: '#fff', fontWeight: '600', fontSize: 13 },
-  logBox: { backgroundColor: '#181818', padding: 12, borderRadius: 8, marginTop: 4 },
-  logText: { color: '#9ae6b4', fontSize: 12 },
-});
 
 export default wrapRootComponent(App, loadConfig());

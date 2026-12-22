@@ -53,26 +53,25 @@ export function useRoomFlow(initialDraft: RoomDraft) {
 
             uploadLockRef.current = true;
             setDraft(startRes.draft);
-            await saveDraftJson(startRes.draft);
-
             try {
+                await saveDraftJson(startRes.draft);
                 const { jobId } = await uploadFn(startRes.draft);
                 const nextRes = transitionDraft(startRes.draft, { type: 'UPLOAD_SUCCESS', jobId });
                 setDraft(nextRes.draft);
-                await saveDraftJson(nextRes.draft);
+                await saveDraftJson(nextRes.draft).catch(() => {});
                 return jobId;
             } catch (err: unknown) {
-                const e = err as { status?: number; code?: string };
+                const e = err as { status?: number; code?: string } | null | undefined;
                 // Per the API contract a 422 means IDEMPOTENCY_KEY_REUSED, not "photo rejected".
                 // Rejection arrives later as a job with status "rejected" (see Task 3 notes).
                 const failEvent: FlowEvent & { reason?: string } = {
                     type: 'ANALYSIS_FAILED',
-                    errorMessage: e.code,
+                    errorMessage: e?.code,
                 };
                 const failRes = transitionDraft(startRes.draft, failEvent);
-                telemetry.onTransition(startRes.draft, { type: 'ANALYSIS_FAILED', reason: e.code }, failRes);
+                telemetry.onTransition(startRes.draft, { type: 'ANALYSIS_FAILED', reason: e?.code }, failRes);
                 setDraft(failRes.draft);
-                await saveDraftJson(failRes.draft);
+                await saveDraftJson(failRes.draft).catch(() => {});
                 throw err;
             } finally {
                 uploadLockRef.current = false;

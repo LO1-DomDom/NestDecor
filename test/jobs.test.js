@@ -1,3 +1,4 @@
+process.env.PROVIDER_MODE = 'mock'; // Never spend live quota in contract tests.
 // Contract tests for the analysis-job endpoints. Uses a fake clock, so no waiting.
 // Usage: npm run test:jobs
 const assert = require('assert');

@@ -253,7 +253,7 @@ function createApp(opts = {}) {
     if (minItems > maxItems) throw httpError(400, 'VALIDATION_ERROR', 'minItems must not be greater than maxItems.');
     const fields = {
       roomId: b.roomId || undefined, budgetVnd, minItems, maxItems, style: b.style || 'auto', prompt: (b.prompt || '').trim(),
-      keepItems: csv(b.keepItems), replaceItems: csv(b.replaceItems), addItems: csv(b.addItems),
+      excludeItems: csv(b.excludeItems), keepItems: csv(b.keepItems), replaceItems: csv(b.replaceItems), addItems: csv(b.addItems),
     };
     const { job, replayed } = jobs.create({
       deviceId: deviceOf(req), idempotencyKey: req.get('idempotency-key'), photo: file.buffer, fields, scenario: scenario.name,
