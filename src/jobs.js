@@ -1,9 +1,6 @@
 // Analysis jobs: the asynchronous "photo + requirements -> AI room analysis" contract.
 //
-// The AI provider is behind a tiny interface (`planOutcome`) so the contract can be developed, tested
-// and demonstrated without a Gemini key. Job state is derived lazily from timestamps (no timers), so
-// it is deterministic in tests and survives nothing but the process, exactly like the rest of the
-// in-memory store. A real provider adapter must keep the same outcome shape (see README, "Plugging in Gemini").
+// Mock uses a deterministic clock. Live runs the provider pipeline once per attempt.
 const crypto = require('crypto');
 const { randomUUID } = require('crypto');
 
@@ -58,7 +55,10 @@ function buildResult(photoHash, requirements) {
 
 function createJobs(opts = {}) {
   const baseDelayMs = opts.delayMs ?? Number(process.env.MOCK_AI_DELAY_MS ?? 4000);
-  const debugEnabled = opts.debugScenarios ?? (process.env.ENABLE_DEBUG_SCENARIOS !== 'false');
+  const mode = opts.mode || process.env.PROVIDER_MODE || 'mock';
+  if (!['mock','live','demo'].includes(mode)) throw Error('Invalid PROVIDER_MODE');
+  const live = mode === 'live' ? require('./liveAnalysis').createLiveAnalysis() : null;
+  const debugEnabled = !live && (opts.debugScenarios ?? (process.env.ENABLE_DEBUG_SCENARIOS !== 'false'));
   const now = opts.now || Date.now;
   const jobs = new Map();       // jobId -> job
   const keys = new Map();       // `${deviceId}\u0000${key}` -> { jobId, fingerprint }
@@ -99,11 +99,15 @@ function createJobs(opts = {}) {
     const terminal = !['queued', 'running'].includes(status);
     const out = {
       jobId: job.id, status, clientState: STATUS_TO_CLIENT[status], attempt: job.attempt,
-      stage: status === 'queued' ? 'queued' : status === 'running' ? (t - job.startAtMs < (job.finishAtMs - job.startAtMs) * 0.7 ? 'analyzing' : 'validating') : 'done',
+      stage: live ? (terminal ? 'done' : job.liveStage) : status === 'queued' ? 'queued' : status === 'running' ? (t - job.startAtMs < (job.finishAtMs - job.startAtMs) * 0.7 ? 'analyzing' : 'validating') : 'done',
       pollAfterMs: terminal ? 0 : 2000,
       createdAt: new Date(job.createdAtMs).toISOString(), updatedAt: new Date(terminal ? job.finishAtMs : Math.min(t, job.finishAtMs)).toISOString(),
       expiresAt: new Date(job.expiresAtMs).toISOString(),
     };
+    if (!terminal) {
+      out.elapsedMs = Math.max(0, t - job.attemptStartedMs);
+      if (live && job.progress) out.progress = job.progress;
+    }
     if (job.roomId) out.roomId = job.roomId;
     if (status === 'succeeded') out.result = job.result;
     if (status === 'rejected') out.rejection = { code: job.outcome.code, message: job.outcome.message };
@@ -140,9 +144,9 @@ function createJobs(opts = {}) {
       const t = now();
       const job = {
         id: randomUUID(), deviceId, roomId: fields.roomId, attempt: 1, createdAtMs: t, attemptStartedMs: t,
-        expiresAtMs: t + JOB_TTL_MS, photoHash, requirements: fields, result: buildResult(photoHash, fields),
+        expiresAtMs: t + JOB_TTL_MS, photoHash, requirements: fields, result: live ? undefined : buildResult(photoHash, fields),
       };
-      plan(job, scenario);
+      if (live) live(job, photo); else plan(job, scenario);
       jobs.set(job.id, job); keys.set(mapKey, { jobId: job.id, fingerprint });
       return { job, replayed: false };
     },
@@ -158,8 +162,12 @@ function createJobs(opts = {}) {
         const e = new Error(v.status === 'rejected' ? 'A rejected photo cannot be retried. Replace the photo and start a new analysis.' : 'This failure is not retryable.');
         e.status = 409; e.code = 'JOB_NOT_RETRYABLE'; throw e;
       }
+      if (live) {
+        const wait = throttle(job.deviceId);
+        if (wait) throw Object.assign(Error("Try again later."), {status:429,code:"TOO_MANY_JOBS",retryAfterSec:wait});
+      }
       job.attempt += 1; job.attemptStartedMs = now(); job.expiresAtMs = now() + JOB_TTL_MS;
-      plan(job, scenario);
+      if (live) live(job); else plan(job, scenario);
       return { job, changed: true };
     },
     size: () => jobs.size,
