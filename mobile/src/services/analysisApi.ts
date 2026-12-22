@@ -2,6 +2,7 @@ import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { RoomDraft } from '../types/draft';
+import { track, withApiTelemetry } from '../monitoring';
 
 const devHost = __DEV__
   ? Constants.expoConfig?.hostUri?.split(':')[0]
@@ -151,7 +152,7 @@ function getHeaderCaseInsensitive(
   return undefined;
 }
 
-export async function fetchHealth(timeoutMs = 70000): Promise<HealthResponse> {
+async function fetchHealthRaw(timeoutMs = 70000): Promise<HealthResponse> {
   const res = await fetchWithTimeout(
     `${API_BASE_URL}/health`,
     { method: 'GET', headers: { Accept: 'application/json' } },
@@ -176,7 +177,7 @@ export async function fetchHealth(timeoutMs = 70000): Promise<HealthResponse> {
   };
 }
 
-export async function uploadRoomJob(
+async function uploadRoomJobRaw(
   draft: RoomDraft,
   opts?: { debugScenario?: string },
 ): Promise<UploadJobResponse> {
@@ -314,7 +315,7 @@ export async function uploadRoomJob(
   return { jobId: job.jobId, replayed, job: { ...job, retryAfterMs } };
 }
 
-export async function fetchJobStatus(
+async function fetchJobStatusRaw(
   jobId: string,
   deviceId = 'anonymous',
   timeoutMs = 30000,
@@ -348,12 +349,12 @@ export async function fetchJobStatus(
   return { ...job, jobId: job.jobId || jobId, retryAfterMs };
 }
 
-export async function retryAnalysisJob(
+async function retryAnalysisJobRaw(
   jobId: string,
   deviceId = 'anonymous',
   debugScenario?: string,
   timeoutMs = 30000,
-): Promise<JobStatusResponse> {
+): Promise<{ job: JobStatusResponse; httpStatus: number }> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'X-Device-Id': deviceId,
@@ -382,5 +383,26 @@ export async function retryAnalysisJob(
   }
 
   const job = data as unknown as JobStatusResponse;
-  return { ...job, jobId: job.jobId || jobId, retryAfterMs };
+  return { job: { ...job, jobId: job.jobId || jobId, retryAfterMs }, httpStatus: res.status };
+}
+
+// Keep the public API identical to the tested local version.
+export function fetchHealth(timeoutMs = 70000): Promise<HealthResponse> {
+  return withApiTelemetry(track, { method: 'GET', path: '/health' },
+    () => fetchHealthRaw(timeoutMs));
+}
+export function uploadRoomJob(draft: RoomDraft, opts?: { debugScenario?: string }): Promise<UploadJobResponse> {
+  return withApiTelemetry(track, { method: 'POST', path: '/api/analysis-jobs', scenario: opts?.debugScenario },
+    () => uploadRoomJobRaw(draft, opts),
+    r => ({ status: r.replayed ? 200 : 202, replayed: r.replayed }));
+}
+export function fetchJobStatus(jobId: string, deviceId = 'anonymous', timeoutMs = 30000): Promise<JobStatusResponse> {
+  return withApiTelemetry(track, { method: 'GET', path: '/api/analysis-jobs/:id' },
+    () => fetchJobStatusRaw(jobId, deviceId, timeoutMs));
+}
+export async function retryAnalysisJob(jobId: string, deviceId = 'anonymous', debugScenario?: string, timeoutMs = 30000): Promise<JobStatusResponse> {
+  const result = await withApiTelemetry(track, { method: 'POST', path: '/api/analysis-jobs/:id/retry', scenario: debugScenario },
+    () => retryAnalysisJobRaw(jobId, deviceId, debugScenario, timeoutMs),
+    r => ({ status: r.httpStatus }));
+  return result.job;
 }

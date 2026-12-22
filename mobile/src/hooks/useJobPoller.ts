@@ -13,6 +13,7 @@ interface UseJobPollerOptions {
   step: FlowStep;
   enabled?: boolean;
   maxDelayMs?: number;
+  onPoll?: () => void;
   onStatus?: (res: JobStatusResponse) => void;
   onSucceeded?: (res: JobStatusResponse) => void;
   onFailed?: (res: JobStatusResponse) => void;
@@ -52,6 +53,7 @@ export function useJobPoller({
   step,
   enabled = true,
   maxDelayMs = 8000,
+  onPoll,
   onStatus,
   onSucceeded,
   onFailed,
@@ -66,6 +68,7 @@ export function useJobPoller({
   const [lastError, setLastError] = useState<string | null>(null);
 
   const callbacksRef = useRef({
+    onPoll,
     onStatus,
     onSucceeded,
     onFailed,
@@ -74,6 +77,7 @@ export function useJobPoller({
   });
   useEffect(() => {
     callbacksRef.current = {
+      onPoll,
       onStatus,
       onSucceeded,
       onFailed,
@@ -123,6 +127,7 @@ export function useJobPoller({
       setIsPolling(true);
 
       try {
+        callbacksRef.current.onPoll?.();
         const res = await fetchJobStatus(jobId, deviceId);
         if (cancelled) return;
 

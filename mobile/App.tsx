@@ -53,6 +53,7 @@ import {
 import Plan from './src/ui/Plan';
 import Progress, { statusText } from './src/ui/Progress';
 import Form from './src/ui/Form';
+import { initMonitoring, loadConfig, track, wrapRootComponent, MonitoringDebugPanel } from './src/monitoring';
 
 const storage = 'nestdecor.saved.v1';
 function empty(deviceId?: string): RoomDraft {
@@ -73,11 +74,16 @@ function message(e: unknown) {
       : e.message;
   return 'Không kết nối được máy chủ. Kiểm tra mạng và địa chỉ API.';
 }
-export default function App() {
+function App() {
   const router = useRouter();
   const { tab } = useLocalSearchParams<{ tab?: string }>();
   const screen = tab === 'saved' ? 'saved' : tab === 'room' ? 'room' : 'home';
-  const { draft: d, setDraft, triggerUpload, dispatch } = useRoomFlow(empty());
+  const { draft: d, setDraft, triggerUpload, dispatch, telemetry } = useRoomFlow(empty());
+  const resultSeen = useRef<string | null>(null);
+  const interrupted = useRef(false);
+  const [monitorPanel, setMonitorPanel] = useState(false);
+  const monitoringDebug = __DEV__ || process.env.EXPO_PUBLIC_MONITORING_DEBUG === 'true';
+  useEffect(() => { void initMonitoring().catch(() => {}); }, []);
   const [loaded, load] = useState(false),
     [offline, network] = useState(false),
     [lastJob, setLastJob] = useState<JobStatusResponse>();
@@ -160,6 +166,7 @@ export default function App() {
           if (restored.step === 'Ready' && !restored.consentAccepted)
             restored.step = 'ConsentPending';
           setDraft(restored);
+          track('draft_restored', { step: restored.step, image_missing: restored.imageMissing });
         }
       } catch {
         if (active) tell('Không đọc được bản nháp. Hãy chọn lại ảnh.');
@@ -186,15 +193,15 @@ export default function App() {
   );
   const finish = (res: JobStatusResponse) => {
     setDraft((old) => {
-      if (old.jobId !== res.jobId) return old;
-      const next = transitionDraft(old, {
-        type:
-          res.status === 'succeeded'
-            ? 'ANALYSIS_SUCCEEDED'
-            : res.status === 'rejected'
-              ? 'ANALYSIS_REJECTED'
-              : 'ANALYSIS_FAILED',
-      }).draft;
+      if (old.jobId !== res.jobId || old.step !== 'Analyzing') return old;
+      const event = res.status === 'succeeded'
+        ? { type: 'ANALYSIS_SUCCEEDED' as const }
+        : res.status === 'rejected'
+          ? { type: 'ANALYSIS_REJECTED' as const, reason: res.rejection?.code }
+          : { type: 'ANALYSIS_FAILED' as const, errorMessage: res.error?.code };
+      const transition = transitionDraft(old, event);
+      telemetry.onTransition(old, event, transition);
+      const next = transition.draft;
       return {
         ...next,
         result:
@@ -222,6 +229,7 @@ export default function App() {
     deviceId: d.deviceId,
     step: d.step,
     enabled: loaded && !offline,
+    onPoll: telemetry.onPoll,
     onStatus: (r) =>
       setLastJob(
         r.status === 'running' || r.status === 'queued' ? r : undefined,
@@ -231,6 +239,21 @@ export default function App() {
     onRejected: finish,
     onJobLost: lost,
   });
+  useEffect(() => {
+    if (!poller.isForeground && running && !interrupted.current) {
+      interrupted.current = true;
+      track('flow_interrupted', { step: d.step });
+    } else if (poller.isForeground && interrupted.current) {
+      interrupted.current = false;
+      track('flow_resumed', { to_step: d.step });
+    }
+  }, [poller.isForeground, running, d.step]);
+  useEffect(() => {
+    if (loaded && screen === 'room' && d.step === 'Succeeded' && d.result && !choosing && d.jobId && resultSeen.current !== d.jobId) {
+      resultSeen.current = d.jobId;
+      telemetry.onResultViewed();
+    }
+  }, [loaded, screen, d.step, d.result, d.jobId, choosing, telemetry]);
   async function task(fn: () => Promise<void>) {
     if (lock.current) return;
     lock.current = true;
@@ -276,6 +299,7 @@ export default function App() {
         };
         await saveDraftJson(value);
         setDraft(value);
+        track('photo_selected', { step: d.step });
         choose(false);
         setFresh(false);
         deny(false);
@@ -312,7 +336,9 @@ export default function App() {
       if (d.step === 'Failed' && d.jobId) {
         try {
           await retryAnalysisJob(d.jobId, d.deviceId);
-          setDraft({ ...d, step: 'Analyzing', failure: undefined });
+          const next: RoomDraft = { ...d, step: 'Analyzing', failure: undefined };
+          telemetry.onTransition(d, { type: 'RETRY_UPLOAD' }, { accepted: true, draft: next });
+          setDraft(next);
         } catch (e) {
           if (e instanceof ApiRequestError && e.status === 404) lost();
           else if (e instanceof ApiRequestError && e.status === 409) {
@@ -342,6 +368,7 @@ export default function App() {
       try {
         await AsyncStorage.setItem(storage, JSON.stringify(next));
         setSaved(next);
+        if (!remove) track('plan_saved');
         if (remove) {
           open(null);
           if (
@@ -394,7 +421,7 @@ export default function App() {
               >
                 <Feather name="feather" size={20} color="white" />
               </View>
-              <Text style={[s.title, { fontSize: 22, flex: 1 }]}>
+              <Text style={[s.title, { fontSize: 22, flex: 1 }]} onLongPress={monitoringDebug ? () => setMonitorPanel(v => !v) : undefined}>
                 NestDecor
               </Text>
               <Pressable
@@ -448,6 +475,7 @@ export default function App() {
           }}
           keyboardShouldPersistTaps="handled"
         >
+          {monitoringDebug && monitorPanel && <MonitoringDebugPanel />}
           {!!notice && (
             <Text accessibilityLiveRegion="polite" style={[s.note, s.label]}>
               {notice}
@@ -785,3 +813,5 @@ export default function App() {
     </SafeAreaView>
   );
 }
+
+export default wrapRootComponent(App, loadConfig());
