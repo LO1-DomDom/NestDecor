@@ -421,9 +421,18 @@ function App() {
               >
                 <Feather name="feather" size={20} color="white" />
               </View>
-              <Text style={[s.title, { fontSize: 22, flex: 1 }]} onLongPress={monitoringDebug ? () => setMonitorPanel(v => !v) : undefined}>
-                NestDecor
-              </Text>
+              <Pressable
+                style={{ flex: 1 }}
+                onPress={
+                  monitoringDebug
+                    ? () => setMonitorPanel(v => !v)
+                    : undefined
+                }
+              >
+                <Text style={[s.title, { fontSize: 22 }]}>
+                  NestDecor
+                </Text>
+              </Pressable>
               <Pressable
                 accessibilityLabel="Đã lưu"
                 accessibilityRole="button"
