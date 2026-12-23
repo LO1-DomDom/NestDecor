@@ -11,7 +11,7 @@ const ev = (name: MonitoringEvent['name'], props = {}): MonitoringEvent => ({
 
 describe('PostHogSink', () => {
     it('posts a batch to /batch/ with anonymous properties', async () => {
-        const calls: Array<{ url: string; body: any }> = [];
+        const calls: { url: string; body: any }[] = [];
         const sink = new PostHogSink({
             apiKey: 'phc_test',
             host: 'https://eu.i.posthog.com/',

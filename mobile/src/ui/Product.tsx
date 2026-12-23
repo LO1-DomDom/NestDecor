@@ -1,15 +1,15 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { View, Image, Linking, Alert } from 'react-native';
 import { green, s, Link } from './kit';
 import type { Offer } from '../types/plan';
 import Feather from '@expo/vector-icons/Feather';
 
 export function Thumb({ url }: { url?: string }) {
-  const [broken, set] = useState(false);
-  return url && !broken ? (
+  const [failedUrl, setFailedUrl] = useState<string>();
+  return url && url !== failedUrl ? (
     <Image
       source={{ uri: url }}
-      onError={() => set(true)}
+      onError={() => setFailedUrl(url)}
       style={s.photo}
       resizeMode="contain"
     />

@@ -1,61 +1,67 @@
-# NestDecor Mobile (`mobile/`)
+# NestDecor Mobile
 
-Ứng dụng React Native / Expo cho **NestDecor** (môn CO3043 Mobile Application Development, ĐH Bách Khoa — ĐHQG TP.HCM), hỗ trợ chụp/chọn ảnh phòng, quản lý draft bền vững trên thiết bị, điều phối máy trạng thái upload/phân tích và đồng bộ với API v1.1.0 của backend.
+Expo Router application using React Native and React Native Web. Android, iOS and web share the same TypeScript source code; native platform behavior and permissions must be tested separately.
 
-## 1. Cấu trúc thư mục gợi ý
+## Development
 
-```text
-mobile/
-├── App.tsx                          # Màn hình test & tích hợp luồng Task 1, 2, 3
-└── src/
-    ├── types/
-    │   └── draft.ts                 # RoomDraft, FlowStep, DecorAction, createEmptyDraft
-    ├── state/
-    │   └── flowMachine.ts           # Máy trạng thái & guard chuyển bước (transitionDraft)
-    ├── services/
-    │   ├── draftStorage.ts          # Lưu/khôi phục draft JSON & copy/xóa ảnh trong drafts/
-    │   └── analysisApi.ts           # Gọi /health, /api/analysis-jobs, poll, retry (multipart)
-    └── hooks/
-        ├── useDraftAutoSave.ts      # Auto-save debounce + flush khi app xuống nền
-        ├── useRoomFlow.ts           # Hook bọc flowMachine + khóa chống double-tap upload
-        └── useJobPoller.ts          # Poll job theo foreground, backoff, xử lý 429/50x/404
+Install dependencies from this directory:
+
+```bash
+npm ci
 ```
 
-## 2. Cấu hình môi trường
+Copy `.env.example` to `.env` and configure the API base URL.
 
-Tạo file `.env` (hoặc truyền biến khi chạy Expo):
+| Environment variable | Purpose |
+| --- | --- |
+| `EXPO_PUBLIC_API_BASE_URL` | Backend origin, e.g. `http://192.168.1.10:3000` for a local phone test or the deployed HTTPS URL for a release. |
+| `EXPO_PUBLIC_SENTRY_DSN` | Optional Sentry project DSN. |
+| `EXPO_PUBLIC_POSTHOG_KEY` | Optional PostHog public project key. |
+| `EXPO_PUBLIC_POSTHOG_HOST` | PostHog ingestion origin; defaults to the US host. |
+| `EXPO_PUBLIC_APP_VERSION` | Optional telemetry version override; defaults to the package version. |
+| `EXPO_PUBLIC_MONITORING_DEBUG` | Set to `true` for the monitoring panel in a non-development test build. |
 
-```env
-EXPO_PUBLIC_API_BASE_URL=http://localhost:3000
-```
+The development web client defaults to `http://localhost:3000`. On a phone, localhost refers to the phone itself; use an explicit reachable URL. Release builds have no localhost fallback. All `EXPO_PUBLIC_*` values are bundled into the app, so never place secret provider credentials here.
 
-* Khi chạy backend local (`server.js` cổng `3000`), trỏ `EXPO_PUBLIC_API_BASE_URL` sang IP LAN của máy (ví dụ `http://192.168.x.x:3000`) để Expo Go trên điện thoại truy cập được.
-* Với Render free tier, lần gọi `GET /health` đầu sau khi ngủ có thể mất 30–60 giây để wake-up.
+| Command | Purpose |
+| --- | --- |
+| `npm start` | Start Expo development server. |
+| `npm run web` | Open the web client. |
+| `npm run android` | Open Android development client. |
+| `npm run ios` | Open iOS development client. |
+| `npx tsc --noEmit` | Type checking. |
+| `npm test -- --runInBand` | Run Jest tests. |
 
-## 3. Hợp đồng API & State Machine (v1.1.0)
+## Source structure
 
-* **Headers bắt buộc/khuyến nghị:** `Idempotency-Key` (16–64 ký tự `[A-Za-z0-9_-]+`, sinh 1 key cho mỗi lượt phân tích) và `X-Device-Id` (cô lập job theo thiết bị).
-* **Multipart `POST /api/analysis-jobs`:** Gửi file ảnh qua field `photo` (JPEG/PNG/WebP, tối đa 3 MB), kèm `consentAcceptedAt`, `budgetVnd`, `minItems`, `maxItems`, `style` (`auto`, `minimalism`, `scandinavian`, `vintage`), `prompt`, `keepItems`, `replaceItems`, `addItems`, `roomId`.
-* **Polling `GET /api/analysis-jobs/{jobId}`:** Chỉ poll khi app ở foreground (`active`), bắt đầu từ `pollAfterMs` / 2s, tăng dần `1.5x` tối đa 8s.
-* **Retry `POST /api/analysis-jobs/{jobId}/retry`:** Dùng cho job `failed` có thể retry mà không upload lại ảnh.
-* **Xử lý lỗi & cold-start:**
-  * `429` / `502` / `503` / `504`: Tôn trọng `Retry-After` hoặc backoff transport, giữ nguyên `Idempotency-Key`.
-  * `404 JOB_NOT_FOUND` hoặc `bootId` đổi sau khi gọi `GET /health`: Xóa `jobId` cũ, giữ `Idempotency-Key` để gửi lại `POST`.
-  * `Rejected` hoặc đổi ảnh: Reset `jobId` và `idempotencyKey` để tạo key mới.
+| Path | Responsibility |
+| --- | --- |
+| `src/app/` | Expo Router entry and root layout. |
+| `App.tsx` | Screen coordination, user actions and job lifecycle. |
+| `src/ui/` | Home, saved plans, preferences, progress, products and placement visualization. |
+| `src/state/`, `src/hooks/` | Flow state machine, draft auto-save and job polling. |
+| `src/services/` | API transport, image preparation and draft storage. |
+| `src/types/` | Drafts, preferences, plan models and validation. |
+| `src/monitoring/` | Usage events, API telemetry, error reporting and local summaries. |
 
-## 4. Chạy & kiểm thử nhanh
+## User flow and persistence
 
-1. Cài dependencies và khởi động Metro:
-   ```bash
-   npm install
-   npx expo start
-   ```
-2. Kiểm tra 3 nhóm ca test chính trên `App.tsx`:
-   * **Task 1 (Draft & File):** Auto-save debounce, flush khi xuống nền, đổi ảnh reset consent/key, `Simulate Lost File` → force-close & mở lại kiểm tra `imageMissing: true`.
-   * **Task 2 (State Machine):** Chặn upload khi thiếu ảnh/consent, khóa double-tap khi `Uploading`, chuyển `Pause`/`Resume`/`Reset`.
-   * **Task 3 (API & Interruption):** Upload `202`/replay `200`, poll foreground, test `X-Debug-Scenario` (`http_429`, `http_503`, `http_504`, `rejected_dark`, `ai_timeout`) khi server bật debug.
+1. Capture or import a photo. The app converts it to JPEG, reducing the longest side to at most 1536 pixels.
+2. Accept cloud processing and analyze the photo. Correct detected object names, remove mistaken detections or add missing objects, and choose keep, replace or remove.
+3. Set budget, item count, style and design instructions. Submit to generate shopping needs.
+4. Review the design and needs. Confirm to start the iterative product search; changing preferences regenerates needs before searching.
+5. Review products, alternatives and placement. Adjust selections and save locally.
 
-## 5. Lưu ý trước khi gộp bản nộp
+Drafts retain the device ID, image, current phase, confirmed object list, generated needs, requirements, consent and job identifiers. Each phase is a separate asynchronous job with its own request key. Polling stops when offline or in the background and resumes when possible. A lost job requires resubmission; a missing local photo requires selecting another image. Saved plans remain local rather than being synchronized to an account.
 
-* Gỡ hoặc ẩn sau `__DEV__` nút test tạm **`Simulate Lost File`** và thanh chọn **`X-Debug-Scenario`**.
-* Đảm bảo backend trên Render đã deploy đúng bản v1.1.0 (xác nhận `GET /health` trả `bootId` và `/api/analysis-jobs` tồn tại).
+## Release checklist
+
+- Deploy a working live backend and configure its HTTPS URL before bundling the app.
+- Review app name, identifier, version, permissions and icons in `app.json`.
+- Configure Android build and signing credentials for the team's chosen build workflow; this snapshot does not include an EAS build profile or Android package identifier.
+- Run type checking and Jest; test the installed APK on a physical device.
+- Verify capture/import, consent, live analysis, network interruption, return from background, retry, alternatives and saved plans.
+- For a user-testing build, enable the monitoring panel if needed and verify local log export and any configured dashboards. Disable the panel for a normal release.
+- Keep API keys, signing credentials and participant data out of Git.
+
+See the [API contract](../docs/API_STATE_CONTRACT.md) and [monitoring guide](../docs/MONITORING.md).

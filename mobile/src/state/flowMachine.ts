@@ -107,6 +107,11 @@ export function transitionDraft(draft: RoomDraft, event: FlowEvent): TransitionR
                 draft: {
                     ...draft,
                     imageUri: event.imageUri,
+                    phase: 'observe',
+                    result: undefined,
+                    choices: {},
+                    objectActions: {},
+                    failure: undefined,
                     imageMissing: false,
                     consentAccepted: false,
                     consentTimestamp: null,

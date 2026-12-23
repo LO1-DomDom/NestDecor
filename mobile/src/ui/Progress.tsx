@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Image, Text, View, StyleSheet } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
 import { green, mint, line, muted, s } from './kit';
-import { labels, money } from '../types/plan';
+import { money } from '../types/plan';
 import type { JobStatusResponse } from '../services/analysisApi';
 import { Thumb } from './Product';
 
@@ -17,11 +17,7 @@ const stages: Record<string, string> = {
 export function statusText(job?: JobStatusResponse) {
   const p = job?.progress;
   if (!p) return stages[job?.stage ?? 'queued'] ?? 'Đang chuẩn bị gợi ý';
-  const name = (
-    labels[p.category ?? ''] ??
-    p.category ??
-    'sản phẩm'
-  ).toLowerCase();
+  const name = (p.label ?? 'sản phẩm').toLowerCase();
   switch (p.phase) {
     case 'planning':
       return 'Đang cân đối ngân sách cho ' + name;
@@ -29,11 +25,11 @@ export function statusText(job?: JobStatusResponse) {
       return (
         'Đang tìm ' +
         name +
-        ' · Đã nhận ' +
+        ' · Đã xử lý ' +
         p.finished +
         '/' +
         p.searches +
-        ' phản hồi'
+        ' truy vấn'
       );
     case 'comparing':
       return 'Đang so sánh ' + p.candidates + ' mẫu ' + name;
@@ -48,7 +44,8 @@ function Clock({ elapsed }: { elapsed?: number }) {
   useEffect(() => {
     const start = Date.now() - (elapsed ?? 0);
     const tick = () => setSeconds(Math.floor((Date.now() - start) / 1000));
-    const id = setInterval(tick, 500);
+    tick();
+    const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [elapsed]);
   return (
@@ -67,18 +64,20 @@ function Clock({ elapsed }: { elapsed?: number }) {
   );
 }
 const steps = [
-  'Phân tích phòng và nhu cầu',
+  'Nhu cầu đã xác nhận',
   'Tìm và chọn sản phẩm',
   'Bố trí trên ảnh phòng',
 ];
 export default function Progress({
   job,
+  phase,
   image,
   uploading,
   paused,
   budget,
 }: {
   job?: JobStatusResponse;
+  phase: import('../types/draft').JobPhase;
   image: string;
   uploading: boolean;
   paused?: string;
@@ -92,8 +91,16 @@ export default function Progress({
       : p ||
           ['searching', 'evaluating', 'optimizing'].includes(job?.stage ?? '')
         ? 1
-        : 0;
-  const active = uploading ? 'Đang gửi ảnh phòng' : statusText(job);
+        : 1;
+  const active = uploading ? 'Đang gửi ảnh phòng' : job?.progress ? statusText(job) : 'Đang chuẩn bị tìm sản phẩm';
+  if (phase !== 'plan') return (
+    <View style={s.card}>
+      <Text style={s.h}>{phase === 'observe' ? 'Đang nhận diện đồ vật' : 'Đang phân tích nhu cầu'}</Text>
+      {image ? <Image source={{ uri: image }} style={s.photo} /> : null}
+      <Text style={s.body}>{paused ?? (uploading ? 'Đang gửi ảnh phòng' : 'Đang chờ Gemini trả kết quả')}</Text>
+      <Clock elapsed={job?.elapsedMs} />
+    </View>
+  );
   return (
     <>
       <View style={s.row}>
@@ -160,8 +167,10 @@ export default function Progress({
                     </Text>
                     {p?.round && (
                       <Text style={ui.counter}>
-                        Nhóm {p.round}/{p.groups.length}
-                        {p.attempt === 2 ? '  ·  Lượt tìm thứ 2' : ''}
+                        Món {p.round}/{p.needs.length}
+                        {p.attempt && p.attempt > 1
+                          ? '  ·  Lượt tìm thứ ' + p.attempt
+                          : ''}
                       </Text>
                     )}
                   </View>
@@ -186,11 +195,11 @@ export default function Progress({
       </View>
       {p && chosen.length === 0 && (
         <View style={s.card}>
-          <Text style={s.small}>NHÓM SẢN PHẨM DỰ KIẾN</Text>
+          <Text style={s.small}>NHU CẦU MUA SẮM</Text>
           <View style={s.wrap}>
-            {p.groups.map((c, i) => (
+            {p.needs.map((need, i) => (
               <View
-                key={i}
+                key={need.id}
                 style={{
                   borderRadius: 18,
                   paddingHorizontal: 12,
@@ -204,7 +213,7 @@ export default function Progress({
                     { color: p.round === i + 1 ? 'white' : green },
                   ]}
                 >
-                  {labels[c] ?? c}
+                  {need.label}
                 </Text>
               </View>
             ))}
@@ -219,7 +228,8 @@ export default function Progress({
               <Thumb url={item.imageUrl} />
               <View style={{ flex: 1, gap: 3 }}>
                 <Text style={s.body}>
-                  {labels[item.category] ?? item.category}
+                  {p?.needs.find((n) => n.id === item.needId)?.label ??
+                    item.title}
                 </Text>
                 <Text style={s.label} numberOfLines={2}>
                   {item.title}
@@ -235,7 +245,12 @@ export default function Progress({
       {!!p?.skipped.length && (
         <Text style={s.body}>
           Chưa tìm được món phù hợp cho nhóm{' '}
-          {p.skipped.map((c) => (labels[c] ?? c).toLowerCase()).join(', ')}.
+          {p.skipped
+            .map((id) =>
+              (p.needs.find((n) => n.id === id)?.label ?? id).toLowerCase(),
+            )
+            .join(', ')}
+          .
         </Text>
       )}
       <Text style={s.body}>

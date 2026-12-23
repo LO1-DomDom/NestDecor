@@ -1,7 +1,8 @@
+import { markerPosition, markerSize } from './markerLayout';
 import React, { useState } from 'react';
 import { View, Text, Image, Pressable } from 'react-native';
 import { Button, green, s, Chip, mint, Link } from './kit';
-import { Saved, cost, money, pick, labels } from '../types/plan';
+import { Saved, cost, money, pick, offerLabel } from '../types/plan';
 import { Thumb, ShopLink } from './Product';
 import { Alternatives } from './Alternatives';
 
@@ -29,8 +30,7 @@ export default function Plan({
       <View style={s.card}>
         <Text style={s.title}>Chưa có phương án mua sắm</Text>
         <Text style={s.body}>
-          {result.roomSummary ||
-            'Máy chủ chỉ trả kết quả phân tích. Kiểm tra cấu hình live của backend.'}
+          Máy chủ chưa trả về danh sách sản phẩm. Hãy thử lại sau.
         </Text>
         {editing && <Button text="Chỉnh yêu cầu" onPress={editing} />}
       </View>
@@ -119,30 +119,7 @@ export default function Plan({
                 return null;
               const x = p.anchorX * width,
                 y = p.anchorY * height;
-              let best = { x, y },
-                score = Infinity;
-              for (let r = 0; r <= 160; r += 8) {
-                for (let k = 0; k < 16; k++) {
-                  const a = (k * Math.PI) / 8,
-                    X = Math.max(22, Math.min(width - 22, x + r * Math.cos(a))),
-                    Y = Math.max(
-                      22,
-                      Math.min(height - 22, y + r * Math.sin(a)),
-                    );
-                  const value =
-                    Math.hypot(X - x, Y - y) +
-                    occupied.reduce(
-                      (v, o) =>
-                        v + 50 * Math.max(0, 44 - Math.hypot(X - o.x, Y - o.y)),
-                      0,
-                    );
-                  if (value < score) {
-                    score = value;
-                    best = { x: X, y: Y };
-                  }
-                }
-                if (score <= r + 0.01) break;
-              }
+              const best = markerPosition(x, y, width, height, occupied);
               occupied.push(best);
               const len = Math.hypot(best.x - x, best.y - y);
               return (
@@ -171,10 +148,10 @@ export default function Plan({
                     onPress={() => focus(i)}
                     style={{
                       position: 'absolute',
-                      left: best.x - 22,
-                      top: best.y - 22,
-                      width: 44,
-                      height: 44,
+                      left: best.x - markerSize / 2,
+                      top: best.y - markerSize / 2,
+                      width: markerSize,
+                      height: markerSize,
                       alignItems: 'center',
                       justifyContent: 'center',
                       zIndex: 1,
@@ -228,7 +205,7 @@ export default function Plan({
           <Chip
             key={it.id}
             active={active === i}
-            text={`${i + 1} · ${labels[it.category] ?? it.category}${pick(it, choices) ? '' : ' (đã bỏ)'}`}
+            text={`${i + 1} · ${offerLabel(it)}${pick(it, choices) ? '' : ' (đã bỏ)'}`}
             onPress={() => focus(i)}
           />
         ))}

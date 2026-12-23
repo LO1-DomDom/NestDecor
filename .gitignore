@@ -23,6 +23,7 @@ mobile/android/app/build/
 *.log
 npm-debug.log*
 coverage/
+logs/
 
 # OS / Editor
 .DS_Store

@@ -1,9 +1,4 @@
-/**
- * Keys come from EXPO_PUBLIC_* environment variables (see mobile/.env.example).
- * Both the Sentry DSN and the PostHog project key are designed to be embedded
- * in client apps, but they are still kept out of git via .env.
- * With no keys set, the module still works: events go to the local log only.
- */
+import { version } from '../../package.json';
 export interface MonitoringConfig {
     sentryDsn: string | null;
     posthogKey: string | null;
@@ -24,7 +19,7 @@ export function loadConfig(): MonitoringConfig {
         posthogKey: readEnv(process.env.EXPO_PUBLIC_POSTHOG_KEY),
         posthogHost:
             readEnv(process.env.EXPO_PUBLIC_POSTHOG_HOST) ?? 'https://us.i.posthog.com',
-        appVersion: readEnv(process.env.EXPO_PUBLIC_APP_VERSION) ?? '1.0.0',
+        appVersion: readEnv(process.env.EXPO_PUBLIC_APP_VERSION) ?? version,
         debugConsole: typeof __DEV__ !== 'undefined' ? __DEV__ : false,
     };
 }

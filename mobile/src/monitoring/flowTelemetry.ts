@@ -8,6 +8,7 @@ import { AnalysisOutcome, FlowStepName, MonitoringEventName } from './types';
  */
 export interface DraftLike {
     step: FlowStepName;
+    phase?: 'observe' | 'needs' | 'plan';
     imageMissing: boolean;
     prompt: string;
     budget: number | null;
@@ -50,9 +51,10 @@ export function createFlowTelemetry(track: TrackFn, now: () => number = Date.now
     let startedAt: number | null = null;
     let polls = 0;
 
-    const finish = (outcome: AnalysisOutcome, code: string | null) => {
+    const finish = (outcome: AnalysisOutcome, code: string | null, phase?: DraftLike['phase']) => {
         const totalMs = startedAt === null ? null : Math.max(0, now() - startedAt);
         track('analysis_finished', {
+            ...(phase ? { phase } : {}),
             outcome,
             error_code: code,
             total_ms: totalMs,
@@ -85,6 +87,7 @@ export function createFlowTelemetry(track: TrackFn, now: () => number = Date.now
                     startedAt = now();
                     polls = 0;
                     track('analyze_tapped', {
+                        ...(prev.phase ? { phase: prev.phase } : {}),
                         has_prompt: result.draft.prompt.trim().length > 0,
                         has_budget: result.draft.budget !== null,
                     });
@@ -105,15 +108,15 @@ export function createFlowTelemetry(track: TrackFn, now: () => number = Date.now
                     }
                     break;
                 case 'ANALYSIS_SUCCEEDED':
-                    finish('succeeded', null);
+                    finish('succeeded', null, prev.phase);
                     break;
                 case 'ANALYSIS_REJECTED':
-                    finish('rejected', asCode(event.reason));
+                    finish('rejected', asCode(event.reason), prev.phase);
                     break;
                 case 'ANALYSIS_FAILED':
                     // The API client should pass the contract error code (AI_TIMEOUT, ...) in
                     // `reason`; free-text errorMessage values are dropped by asCode.
-                    finish('failed', asCode(event.reason ?? event.errorMessage));
+                    finish('failed', asCode(event.reason ?? event.errorMessage), prev.phase);
                     break;
                 default:
                     break;

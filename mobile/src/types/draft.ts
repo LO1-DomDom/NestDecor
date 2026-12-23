@@ -1,3 +1,5 @@
+import { defaults } from './preferences';
+export { objectLabelsForAction } from './preferences';
 export type FlowStep =
   | 'Editing'
   | 'ConsentPending'
@@ -9,7 +11,9 @@ export type FlowStep =
   | 'Rejected'
   | 'Paused';
 
-export type DecorAction = 'keep' | 'replace' | 'add';
+export type JobPhase = 'observe' | 'needs' | 'plan';
+
+export type DecorAction = 'keep' | 'replace' | 'remove';
 
 export interface RoomDraft {
   draftId: string;
@@ -23,7 +27,8 @@ export interface RoomDraft {
   maxItems: number | null;
   style: string; // 'auto' | 'minimalism' | 'scandinavian' | 'vintage'
   prompt: string;
-  keepReplaceAdd: Record<string, DecorAction>;
+  phase: JobPhase;
+  objectActions: Record<string, DecorAction>;
   step: FlowStep;
   jobId: string | null;
   bootId: string | null;
@@ -32,13 +37,12 @@ export interface RoomDraft {
   ratio?: number;
   result?: import('./plan').Result;
   choices?: import('./plan').Choice;
-  excluded?: string[];
   failure?: { message: string; retryable: boolean };
 }
 
 export function createEmptyDraft(
   draftId = `draft_${Date.now()}`,
-  deviceId = `device_${Date.now().toString(36)}`,
+  deviceId = `device_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
 ): RoomDraft {
   return {
     draftId,
@@ -47,16 +51,30 @@ export function createEmptyDraft(
     imageMissing: false,
     consentAccepted: false,
     consentTimestamp: null,
-    budget: null,
-    minItems: null,
-    maxItems: null,
-    style: 'auto',
+    ...defaults,
     prompt: '',
-    keepReplaceAdd: {},
+    phase: 'observe',
+    objectActions: {},
     step: 'Editing',
     jobId: null,
     bootId: null,
     idempotencyKey: null,
     updatedAt: new Date().toISOString(),
+  };
+}
+
+export function advancePhase(draft: RoomDraft, result: NonNullable<RoomDraft['result']>): Partial<RoomDraft> {
+  if (draft.phase === 'plan') return { result, choices: {}, failure: undefined };
+  return {
+    phase: draft.phase === 'observe' ? 'needs' : 'plan',
+    step: draft.consentAccepted ? 'Ready' : 'ConsentPending',
+    jobId: null,
+    idempotencyKey: null,
+    result,
+    choices: {},
+    failure: undefined,
+    objectActions: draft.phase === 'observe'
+      ? Object.fromEntries((result.detectedObjects ?? []).map(o => [o.id, 'keep' as const]))
+      : draft.objectActions,
   };
 }

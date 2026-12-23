@@ -1,4 +1,3 @@
-# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repo.
 services:
   - type: web
     name: nestdecor-api
@@ -9,9 +8,14 @@ services:
     healthCheckPath: /health
     envVars:
       - key: NODE_VERSION
-        value: 22
+        value: "22"
+      - key: PROVIDER_MODE
+        value: live
       - key: ENABLE_DEBUG_SCENARIOS
-        value: "true" # set to "false" for the public release build
-      # Optional: set your own admin key. If unset, the documented demo key "nestdecor-demo-key" is used.
-      # - key: ADMIN_API_KEY
-      #   sync: false
+        value: "false"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false

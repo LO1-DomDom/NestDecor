@@ -1,21 +1,16 @@
-// Analysis jobs: the asynchronous "photo + requirements -> AI room analysis" contract.
-//
-// Mock uses a deterministic clock. Live runs the provider pipeline once per attempt.
-const crypto = require('crypto');
-const { randomUUID } = require('crypto');
+const { createHash, randomUUID } = require('node:crypto');
 
 const STATUS_TO_CLIENT = { queued: 'Analyzing', running: 'Analyzing', succeeded: 'Succeeded', rejected: 'Rejected', failed: 'Failed' };
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_JOBS = 2000;
+const CREATE_WINDOW_MS = 10 * 60 * 1000;
+const POLL_MS = 2000;
 
-const STYLES = ['minimalism', 'scandinavian', 'vintage'];
 const LABELS = [
-  ['bed', 'Bed'], ['desk', 'Desk'], ['chair', 'Chair'], ['wardrobe', 'Wardrobe'], ['shelf', 'Shelf'],
-  ['lamp', 'Ceiling lamp'], ['curtain', 'Curtain'], ['mirror', 'Mirror'], ['rug', 'Rug'], ['table', 'Side table'],
+  'Giường', 'Bàn làm việc', 'Ghế', 'Tủ quần áo', 'Kệ',
+  'Đèn trần', 'Rèm', 'Gương', 'Thảm', 'Bàn phụ',
 ];
-const PALETTES = [['#F1ECE4', '#C9B79C', '#6B7F6A'], ['#FFFFFF', '#D9D2C5', '#3E5C76'], ['#E8DCC8', '#8C5E3C', '#2F3E34']];
 
-// Debug scenarios let testers force each failure on demand (T5, T8, T9 in the interruption test plan).
 const SCENARIOS = {
   ok: {},
   slow: { delayFactor: 5 },
@@ -27,27 +22,35 @@ const SCENARIOS = {
   rejected_blurry: { reject: { code: 'TOO_BLURRY', message: 'The photo is too blurry. Hold the phone steady and retake it.' } },
   rejected_not_room: { reject: { code: 'NOT_A_ROOM', message: 'This photo does not show a room. Choose a photo of your empty room.' } },
 };
-const TRANSPORT_SCENARIOS = { http_429: 429, http_503: 503, http_504: 504 }; // fail the POST itself, before a job exists
+const TRANSPORT_SCENARIOS = { http_429: 429, http_503: 503, http_504: 504 };
 
-function sha(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+const sha = buf => createHash('sha256').update(buf).digest('hex');
+const jobError = (status, code, message, retryAfterSec) =>
+  Object.assign(new Error(message), { status, code, retryAfterSec });
 
-function pickBy(hash, list, offset = 0) { return list[(parseInt(hash.slice(offset, offset + 4), 16)) % list.length]; }
-
-function buildResult(photoHash, requirements) {
-  const style = requirements.style && requirements.style !== 'auto' ? requirements.style : pickBy(photoHash, STYLES);
-  const n = 3 + (parseInt(photoHash.slice(8, 12), 16) % 3); // 3..5 objects
+function buildResult(photoHash, fields = {}) {
+  const n = 3 + (parseInt(photoHash.slice(8, 12), 16) % 3);
   const detectedObjects = [];
   for (let i = 0; i < n; i++) {
-    const [category, label] = LABELS[(parseInt(photoHash.slice(i * 2, i * 2 + 2), 16) + i * 3) % LABELS.length];
-    if (detectedObjects.some(o => o.category === category)) continue;
-    detectedObjects.push({ id: `o${detectedObjects.length + 1}`, label, category, confidence: Math.round((0.72 + (parseInt(photoHash.slice(20 + i, 22 + i), 16) % 25) / 100) * 100) / 100 });
+    const label = LABELS[(parseInt(photoHash.slice(i * 2, i * 2 + 2), 16) + i * 3) % LABELS.length];
+    if (detectedObjects.some(o => o.label === label)) continue;
+    detectedObjects.push({ id: `o${detectedObjects.length + 1}`, label });
   }
+  const confirmed = fields.context?.detectedObjects;
+  const observed = Array.isArray(confirmed) ? confirmed : detectedObjects;
+  const labels = [...new Set([...(fields.replaceItems || []), ...LABELS])]
+    .filter(label => !(fields.keepItems || []).includes(label) && !(fields.excludeItems || []).includes(label))
+    .slice(0, fields.maxItems);
   return {
-    style,
-    lightLevel: pickBy(photoHash, ['dim', 'normal', 'bright'], 12),
-    palette: pickBy(photoHash, PALETTES, 16),
-    detectedObjects,
-    quality: { brightness: 0.62, sharpness: 0.81 },
+    detectedObjects: observed,
+    ...(fields.phase === 'needs' ? {
+      design: 'Phương án giả lập để kiểm thử.',
+      needs: labels.map((label, i) => ({
+        id: 'mock_' + i, label, searchQuery: label,
+        priority: (fields.replaceItems || []).includes(label) ? 'required' : 'optional',
+        action: (fields.replaceItems || []).includes(label) ? 'replace' : 'add',
+      })),
+    } : {}),
     disclaimer: 'Detected objects and placements are suggestions from an AI model, not measurements.',
     source: 'mock',
   };
@@ -56,35 +59,44 @@ function buildResult(photoHash, requirements) {
 function createJobs(opts = {}) {
   const baseDelayMs = opts.delayMs ?? Number(process.env.MOCK_AI_DELAY_MS ?? 4000);
   const mode = opts.mode || process.env.PROVIDER_MODE || 'mock';
-  if (!['mock','live','demo'].includes(mode)) throw Error('Invalid PROVIDER_MODE');
-  const live = mode === 'live' ? require('./liveAnalysis').createLiveAnalysis() : null;
-  const debugEnabled = !live && (opts.debugScenarios ?? (process.env.ENABLE_DEBUG_SCENARIOS !== 'false'));
+  if (!['mock','live'].includes(mode)) throw Error('Invalid PROVIDER_MODE');
   const now = opts.now || Date.now;
-  const jobs = new Map();       // jobId -> job
-  const keys = new Map();       // `${deviceId}\u0000${key}` -> { jobId, fingerprint }
-  const created = new Map();    // deviceId -> [timestamps] for creation throttling
+  const live = mode === 'live' ? require('./liveAnalysis').createLiveAnalysis(now) : null;
+  const debugEnabled = !live && (opts.debugScenarios ?? (process.env.ENABLE_DEBUG_SCENARIOS !== 'false'));
+  const jobs = new Map();
+  const keys = new Map();
+  const created = new Map();
   const maxPerWindow = opts.maxCreatesPer10Min ?? Number(process.env.MAX_JOBS_PER_10_MIN ?? 10);
+  if (!Number.isSafeInteger(maxPerWindow) || maxPerWindow < 1) throw new Error('Invalid MAX_JOBS_PER_10_MIN');
+  if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) throw new Error('Invalid MOCK_AI_DELAY_MS');
 
   function sweep() {
     const t = now();
-    for (const [id, j] of jobs) if (t > j.expiresAtMs) jobs.delete(id);
-    while (jobs.size > MAX_JOBS) jobs.delete(jobs.keys().next().value);
-    for (const [k, v] of keys) if (!jobs.has(v.jobId)) keys.delete(k);
+    for (const [id, job] of jobs) if (t > job.expiresAtMs) jobs.delete(id);
+    for (const [key, entry] of keys) if (!jobs.has(entry.jobId)) keys.delete(key);
+    for (const [deviceId, times] of created) {
+      const recent = times.filter(time => t - time < CREATE_WINDOW_MS);
+      if (recent.length) created.set(deviceId, recent);
+      else created.delete(deviceId);
+    }
   }
 
-  function throttle(deviceId) {
+  function checkThrottle(deviceId) {
     const t = now();
-    const recent = (created.get(deviceId) || []).filter(x => t - x < 10 * 60 * 1000);
+    const recent = (created.get(deviceId) || []).filter(time => t - time < CREATE_WINDOW_MS);
     if (recent.length >= maxPerWindow) {
-      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + 10 * 60 * 1000 - t) / 1000));
-      return retryAfterSec;
+      const wait = Math.max(1, Math.ceil((recent[0] + CREATE_WINDOW_MS - t) / 1000));
+      throw jobError(429, 'TOO_MANY_JOBS', `Too many analyses started. Try again in ${wait} seconds.`, wait);
     }
-    recent.push(t); created.set(deviceId, recent);
-    return 0;
+    return recent;
+  }
+
+  function recordStart(deviceId, recent) {
+    created.set(deviceId, [...recent, now()]);
   }
 
   function plan(job, scenarioName) {
-    const sc = SCENARIOS[scenarioName] || SCENARIOS.ok;
+    const sc = Object.hasOwn(SCENARIOS, scenarioName) ? SCENARIOS[scenarioName] : SCENARIOS.ok;
     const delay = baseDelayMs * (sc.delayFactor || 1);
     job.startAtMs = job.attemptStartedMs + Math.min(300, baseDelayMs / 4);
     job.finishAtMs = job.attemptStartedMs + delay;
@@ -96,11 +108,12 @@ function createJobs(opts = {}) {
     let status = 'queued';
     if (t >= job.finishAtMs) status = job.outcome.kind;
     else if (t >= job.startAtMs) status = 'running';
-    const terminal = !['queued', 'running'].includes(status);
+    const terminal = status !== 'queued' && status !== 'running';
+    const stage = terminal ? 'done' : live ? job.liveStage : status === 'queued' ? 'queued'
+      : t - job.startAtMs < (job.finishAtMs - job.startAtMs) * 0.7 ? 'analyzing' : 'validating';
     const out = {
       jobId: job.id, status, clientState: STATUS_TO_CLIENT[status], attempt: job.attempt,
-      stage: live ? (terminal ? 'done' : job.liveStage) : status === 'queued' ? 'queued' : status === 'running' ? (t - job.startAtMs < (job.finishAtMs - job.startAtMs) * 0.7 ? 'analyzing' : 'validating') : 'done',
-      pollAfterMs: terminal ? 0 : 2000,
+      stage, pollAfterMs: terminal ? 0 : POLL_MS,
       createdAt: new Date(job.createdAtMs).toISOString(), updatedAt: new Date(terminal ? job.finishAtMs : Math.min(t, job.finishAtMs)).toISOString(),
       expiresAt: new Date(job.expiresAtMs).toISOString(),
     };
@@ -108,7 +121,6 @@ function createJobs(opts = {}) {
       out.elapsedMs = Math.max(0, t - job.attemptStartedMs);
       if (live && job.progress) out.progress = job.progress;
     }
-    if (job.roomId) out.roomId = job.roomId;
     if (status === 'succeeded') out.result = job.result;
     if (status === 'rejected') out.rejection = { code: job.outcome.code, message: job.outcome.message };
     if (status === 'failed') out.error = { code: job.outcome.code, message: job.outcome.message, retryable: job.outcome.retryable };
@@ -116,13 +128,13 @@ function createJobs(opts = {}) {
   }
 
   return {
-    debugEnabled, view, sweep, nowMs: () => now(),
+    view, nowMs: now,
     scenarioFrom(headerValue) {
       if (!debugEnabled || !headerValue) return { name: 'ok' };
-      if (TRANSPORT_SCENARIOS[headerValue]) return { name: headerValue, httpStatus: TRANSPORT_SCENARIOS[headerValue] };
-      return { name: SCENARIOS[headerValue] ? headerValue : 'ok' };
+      if (Object.hasOwn(TRANSPORT_SCENARIOS, headerValue)) return { name: headerValue, httpStatus: TRANSPORT_SCENARIOS[headerValue] };
+      return { name: Object.hasOwn(SCENARIOS, headerValue) ? headerValue : 'ok' };
     },
-    /** Returns { job, replayed } or throws { status, code, message, retryAfterSec? }. */
+
     create({ deviceId, idempotencyKey, photo, fields, scenario }) {
       sweep();
       const photoHash = sha(photo);
@@ -130,48 +142,50 @@ function createJobs(opts = {}) {
       const mapKey = `${deviceId}\u0000${idempotencyKey}`;
       const existing = keys.get(mapKey);
       if (existing) {
-        if (existing.fingerprint !== fingerprint) {
-          const e = new Error('This Idempotency-Key was already used with a different request. Use a new key for a new photo or new requirements.');
-          e.status = 422; e.code = 'IDEMPOTENCY_KEY_REUSED'; throw e;
-        }
+        if (existing.fingerprint !== fingerprint)
+          throw jobError(422, 'IDEMPOTENCY_KEY_REUSED', 'This Idempotency-Key was already used with a different request. Use a new key for a new photo or new requirements.');
         return { job: jobs.get(existing.jobId), replayed: true };
       }
-      const wait = throttle(deviceId);
-      if (wait) {
-        const e = new Error(`Too many analyses started. Try again in ${wait} seconds.`);
-        e.status = 429; e.code = 'TOO_MANY_JOBS'; e.retryAfterSec = wait; throw e;
-      }
+      if (jobs.size >= MAX_JOBS)
+        throw jobError(429, 'TOO_MANY_JOBS', 'Busy. Try again later.', 60);
+      const recent = checkThrottle(deviceId);
       const t = now();
       const job = {
-        id: randomUUID(), deviceId, roomId: fields.roomId, attempt: 1, createdAtMs: t, attemptStartedMs: t,
-        expiresAtMs: t + JOB_TTL_MS, photoHash, requirements: fields, result: live ? undefined : buildResult(photoHash, fields),
+        id: randomUUID(), deviceId, attempt: 1, createdAtMs: t, attemptStartedMs: t,
+        expiresAtMs: t + JOB_TTL_MS, requirements: fields, result: live ? undefined : buildResult(photoHash, fields),
       };
       if (live) live(job, photo); else plan(job, scenario);
-      jobs.set(job.id, job); keys.set(mapKey, { jobId: job.id, fingerprint });
+      recordStart(deviceId, recent);
+      jobs.set(job.id, job);
+      keys.set(mapKey, { jobId: job.id, fingerprint });
       return { job, replayed: false };
     },
     get(deviceId, jobId) {
       const j = jobs.get(jobId);
       return j && j.deviceId === deviceId && now() <= j.expiresAtMs ? j : null;
     },
-    /** failed + retryable -> a new attempt on the same job, reusing the stored photo hash and requirements. */
+
     retry(job, scenario) {
       const v = view(job);
       if (v.status === 'queued' || v.status === 'running' || v.status === 'succeeded') return { job, changed: false };
-      if (v.status === 'rejected' || !job.outcome.retryable) {
-        const e = new Error(v.status === 'rejected' ? 'A rejected photo cannot be retried. Replace the photo and start a new analysis.' : 'This failure is not retryable.');
-        e.status = 409; e.code = 'JOB_NOT_RETRYABLE'; throw e;
-      }
+      if (v.status === 'rejected' || !job.outcome.retryable)
+        throw jobError(409, 'JOB_NOT_RETRYABLE', v.status === 'rejected'
+          ? 'A rejected photo cannot be retried. Replace the photo and start a new analysis.'
+          : 'This failure is not retryable.');
+      const recent = live ? checkThrottle(job.deviceId) : null;
+      const t = now();
+      const attemptState = { attempt: job.attempt + 1, attemptStartedMs: t, expiresAtMs: t + JOB_TTL_MS };
       if (live) {
-        const wait = throttle(job.deviceId);
-        if (wait) throw Object.assign(Error("Try again later."), {status:429,code:"TOO_MANY_JOBS",retryAfterSec:wait});
+        live(job, undefined, attemptState);
+        recordStart(job.deviceId, recent);
+      } else {
+        Object.assign(job, attemptState);
+        plan(job, scenario);
       }
-      job.attempt += 1; job.attemptStartedMs = now(); job.expiresAtMs = now() + JOB_TTL_MS;
-      if (live) live(job); else plan(job, scenario);
       return { job, changed: true };
     },
-    size: () => jobs.size,
+    size() { sweep(); return jobs.size; },
   };
 }
 
-module.exports = { createJobs, SCENARIOS, TRANSPORT_SCENARIOS };
+module.exports = { createJobs };

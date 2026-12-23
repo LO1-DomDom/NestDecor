@@ -56,7 +56,9 @@ async function t(name, fn) {
     const done = await call('GET', `/api/analysis-jobs/${r.json.jobId}`);
     assert.strictEqual(done.json.status, 'succeeded'); assert.strictEqual(done.json.clientState, 'Succeeded');
     assert.strictEqual(done.json.pollAfterMs, 0); assert.strictEqual(done.headers.get('retry-after'), null);
-    assert.ok(done.json.result.detectedObjects.length >= 1); assert.strictEqual(done.json.result.style, 'minimalism');
+    assert.ok(done.json.result.detectedObjects.length >= 1);
+    assert.deepStrictEqual(Object.keys(done.json.result).sort(), ['detectedObjects', 'disclaimer', 'source']);
+    assert.deepStrictEqual(Object.keys(done.json.result.detectedObjects[0]).sort(), ['id', 'label']);
   });
 
   console.log('Idempotency');
@@ -89,6 +91,8 @@ async function t(name, fn) {
     assert.strictEqual(future.json.error.code, 'CONSENT_REQUIRED');
     const txt = await post(uid(), form({ photo: Buffer.from('this is not an image at all, sorry') }));
     assert.strictEqual(txt.status, 415);
+    const badPng = await post(uid(), form({ photo: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(20)]) }));
+    assert.strictEqual(badPng.status, 415);
     const big = await post(uid(), form({ photo: Buffer.concat([jpeg(), Buffer.alloc(3 * 1024 * 1024)]) }));
     assert.strictEqual(big.status, 413); assert.strictEqual(big.json.error.code, 'PHOTO_TOO_LARGE');
     assert.strictEqual((await post(uid(), form({ extra: { minItems: '7', maxItems: '3' } }))).status, 400);

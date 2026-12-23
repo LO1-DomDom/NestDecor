@@ -10,7 +10,8 @@ const DRAFTS_DIR = BASE_DOC_DIR ? `${BASE_DOC_DIR}drafts/` : '';
 const DRAFT_JSON_URI = DRAFTS_DIR ? `${DRAFTS_DIR}draft.json` : '';
 
 async function ensureDraftsDir(): Promise<string> {
-  if (IS_WEB || !DRAFTS_DIR) return '';
+  if (IS_WEB) return '';
+  if (!DRAFTS_DIR) throw new Error('DRAFT_STORAGE');
   const info = await FileSystem.getInfoAsync(DRAFTS_DIR);
   if (!info.exists) {
     await FileSystem.makeDirectoryAsync(DRAFTS_DIR, { intermediates: true });
@@ -60,6 +61,7 @@ export async function loadDraftWithCheck(): Promise<RoomDraft | null> {
 
   if (!raw) return null;
   const draft = JSON.parse(raw) as RoomDraft;
+  draft.objectActions ??= {};
 
   if (!IS_WEB && draft.imageUri) {
     const imgInfo = await FileSystem.getInfoAsync(draft.imageUri);
@@ -77,43 +79,16 @@ export async function loadDraftWithCheck(): Promise<RoomDraft | null> {
   return { ...draft, imageMissing: !draft.imageUri && draft.imageMissing };
 }
 
-export async function copyImageToDrafts(
-  sourceUri: string,
-  previousUri?: string | null,
-): Promise<string> {
+export async function copyImageToDrafts(sourceUri: string): Promise<string> {
   if (IS_WEB) {
     return sourceUri;
   }
   const dir = await ensureDraftsDir();
-  if (previousUri && previousUri.startsWith(dir)) {
-    await FileSystem.deleteAsync(previousUri, { idempotent: true }).catch(
-      () => {},
-    );
-  }
   const extMatch = sourceUri.split('?')[0].match(/\.([a-zA-Z0-9]+)$/);
   const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
   const targetUri = `${dir}draft_${Date.now()}.${ext}`;
   await FileSystem.copyAsync({ from: sourceUri, to: targetUri });
   return targetUri;
-}
-
-export async function clearDraftAndImage(
-  imageUri?: string | null,
-): Promise<void> {
-  if (IS_WEB) {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(DRAFT_JSON_KEY);
-    }
-    return;
-  }
-  if (imageUri) {
-    await FileSystem.deleteAsync(imageUri, { idempotent: true }).catch(
-      () => {},
-    );
-  }
-  await FileSystem.deleteAsync(DRAFT_JSON_URI, { idempotent: true }).catch(
-    () => {},
-  );
 }
 
 export async function discardUnusedImage(uri: string) {

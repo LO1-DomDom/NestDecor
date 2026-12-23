@@ -2,76 +2,19 @@ openapi: 3.0.3
 info:
   title: NestDecor API
   version: 1.1.0
-  description: |
-    Backend for **NestDecor**, a mobile app that helps first-time renters furnish a bare room within a budget
-    (group *Domdom*, course CO3043 Mobile Application Development, Bach Khoa University).
-
-    The API has **three collections** (Catalog, Rooms and Analysis jobs). The first two are described here; **Analysis jobs** are described in the section *Analysis jobs contract* below.
-
-    | Collection | Purpose |
-    | --- | --- |
-    | **Catalog** | Curated catalog of real, purchasable furniture: browse, filter, detail, seller link tracking, and admin CRUD. |
-    | **Rooms** | A user's room plan: size and budget, the room profile (style, light, palette), matched recommendations, and the saved shortlist. |
-    | **Analysis jobs** | Asynchronous AI analysis of a room photo plus the user's requirements. Needs the user's consent to cloud processing. |
-
-    ### How the two collections work together
-    1. `POST /api/rooms` with length, width and budget.
-    2. Get the room profile (style, light level, palette): either start an **analysis job** (`POST /api/analysis-jobs`, photo uploaded after the user's consent) and copy its result, or send a profile computed elsewhere with `PUT /api/rooms/{roomId}/analysis`.
-    3. `GET /api/rooms/{roomId}/recommendations` returns catalog items that fit the room size and the remaining budget, ranked by style match.
-    4. `POST /api/rooms/{roomId}/saved-items` saves an item; `POST /api/catalog/products/{productId}/click` records that the seller link was opened (the signal for assumption A6).
-
-    ### Notes for testers
-    - Click **Try it out** on any endpoint. No login is needed for reads or for the Rooms collection.
-    - **Write operations on the Catalog** (`POST`, `PUT`, `DELETE`) need the `x-api-key` header. Click **Authorize** and enter the demo key `nestdecor-demo-key`.
-    - Rooms are scoped to a device by the optional `X-Device-Id` header (the app has no accounts). If omitted, the device id is `anonymous`.
-    - **Sample data:** the catalog is seeded with 31 *illustrative* items. Sizes and prices are examples; seller links are marketplace search pages, not specific listings. The team replaces them with verified items (backlog T7).
-    - Data is kept in memory and resets when the server restarts. Request rate is limited per IP.
-
-    ### Analysis jobs contract (client state machine <-> server)
-    Analyzing a room photo takes seconds and can fail, so it is an **asynchronous job**.
-
-    | Step | Call | Notes |
-    | --- | --- | --- |
-    | 0 | `GET /health` | Warm-up while the user fills the form. Render free instances sleep after ~15 min and need 30 to 60 s to wake. Compare `bootId` with the one you saw before: if it changed, the server restarted and old jobs are gone. |
-    | 1 | `POST /api/analysis-jobs` | `multipart/form-data` with the photo, the requirements and `consentAcceptedAt`. **`Idempotency-Key` header is required.** Returns `202` and a `jobId`. Sending the same key and the same content again returns `200` with the same job (`Idempotent-Replayed: true`), so a lost response or a double tap never creates a second AI request. |
-    | 2 | `GET /api/analysis-jobs/{jobId}` | Poll every `pollAfterMs` (also in `Retry-After`) while the app is in the foreground and online. Stop on a terminal status. |
-    | 3 | `POST /api/analysis-jobs/{jobId}/retry` | Only for `failed` jobs with `error.retryable = true`. Reuses the uploaded photo, so no second upload. |
-
-    | `status` | App state (`clientState`) | Meaning |
-    | --- | --- | --- |
-    | `queued`, `running` | `Analyzing` | Work in progress. |
-    | `succeeded` | `Succeeded` | `result` is present. |
-    | `rejected` | `Rejected` | The photo cannot be used (`rejection.code`: `NOT_A_ROOM`, `TOO_DARK`, `TOO_BLURRY`). Not retryable: replace the photo and start a new job with a **new** key. |
-    | `failed` | `Failed` | `error.code`: `AI_TIMEOUT`, `AI_RATE_LIMITED`, `AI_INVALID_OUTPUT`, `UPSTREAM_ERROR`. Retry with the retry endpoint. |
-
-    `Editing`, `ConsentPending`, `Ready`, `Uploading` and `Paused` exist only in the app (see the Design for Interruption page of the wiki).
-
-    **HTTP errors vs job errors.** `429` with `Retry-After` is this API throttling the caller (`TOO_MANY_REQUESTS`, or `TOO_MANY_JOBS` after 10 analyses in 10 minutes per device). A `429` from the AI provider never reaches the app as HTTP: it becomes a *failed job* with `AI_RATE_LIMITED`. `502`, `503` and `504` come from the hosting proxy while the instance is waking up or overloaded; they are transport errors, so retry the **same request with the same `Idempotency-Key`** after 2, 4, 8 and 16 seconds. An AI timeout inside the job is `failed` + `AI_TIMEOUT`.
-
-    **Cold start and lost jobs.** Jobs live in memory for 24 hours and do not survive a restart. `GET /api/analysis-jobs/{jobId}` then returns `404 JOB_NOT_FOUND`: the app re-sends `POST` with the **same** key and photo (safe, because the key is also gone and a new job is created).
-
-    **Testing failures.** While `ENABLE_DEBUG_SCENARIOS` is not `false`, the header `X-Debug-Scenario` forces an outcome: `ok`, `slow`, `ai_timeout`, `ai_rate_limited`, `ai_invalid_output`, `upstream_error`, `rejected_dark`, `rejected_blurry`, `rejected_not_room`, and (on `POST` only) `http_429`, `http_503`, `http_504`. The default provider is a deterministic **mock**. In live mode debug headers are ignored. Gemini and SerpAPI produce result.plan with up to 12 categories.
-
-    ### Room fit rule
-    An item `fitsRoom` when its floor footprint (`widthCm x depthCm`) is at most **25 %** of the room floor area, and its longest side is at most **80 %** of the room's longer wall.
-
-    ### Recommendation score (0 to 100)
-    `60` points if the item's styles include the room style, plus up to `40` points for being cheaper relative to the remaining budget.
+  description: AI-powered interior design and budget-constrained product recommendation API.
 servers:
   - url: /
 tags:
-  - name: Catalog
-    description: Collection 1. Curated furniture catalog.
-  - name: Rooms
-    description: Collection 2. Room plans, on-device analysis results, recommendations and saved shortlist.
   - name: Analysis
-    description: Collection 3. Asynchronous AI room analysis jobs (photo + requirements to detected objects, style and palette).
+    description: Asynchronous AI room analysis jobs (photo + requirements to detected objects and shopping plans).
   - name: Health
     description: Liveness check and cold-start detection.
 paths:
   /health:
     get:
-      tags: [Health]
+      tags:
+        - Health
       summary: Liveness check
       operationId: getHealth
       responses:
@@ -81,388 +24,33 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, uptimeSeconds, products, rooms, bootId, startedAt, analysisJobs]
+                required:
+                  - status
+                  - uptimeSeconds
+                  - bootId
+                  - startedAt
+                  - analysisJobs
                 properties:
-                  status: { type: string, example: ok }
-                  uptimeSeconds: { type: integer, example: 120 }
-                  bootId: { type: string, format: uuid, description: 'Changes on every process start. If it differs from the value seen before, the server restarted and in-memory jobs are gone.' }
-                  startedAt: { type: string, format: date-time }
-                  analysisJobs: { type: integer, example: 0 }
-                  products: { type: integer, example: 31 }
-                  rooms: { type: integer, example: 0 }
-
-  /api/catalog/products:
-    get:
-      tags: [Catalog]
-      summary: List products
-      description: Filter, search, sort and paginate the catalog.
-      operationId: listProducts
-      parameters:
-        - { name: category, in: query, schema: { $ref: '#/components/schemas/Category' } }
-        - { name: style, in: query, schema: { $ref: '#/components/schemas/Style' } }
-        - { name: source, in: query, schema: { $ref: '#/components/schemas/Source' } }
-        - { name: minPrice, in: query, description: Minimum price in VND., schema: { type: integer, minimum: 0 } }
-        - { name: maxPrice, in: query, description: Maximum price in VND., schema: { type: integer, minimum: 0 } }
-        - { name: inStock, in: query, schema: { type: boolean } }
-        - { name: q, in: query, description: Case-insensitive text search in the product name., schema: { type: string, maxLength: 100 } }
-        - name: sort
-          in: query
-          schema: { type: string, enum: [newest, price_asc, price_desc, name], default: newest }
-        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
-      responses:
-        '200':
-          description: A page of products.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProductPage' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
-    post:
-      tags: [Catalog]
-      summary: Create a product (admin)
-      operationId: createProduct
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ProductInput' }
-            example:
-              name: Compact bedside table 35cm
-              category: table
-              styles: [minimalism, scandinavian]
-              priceVnd: 210000
-              widthCm: 35
-              depthCm: 30
-              heightCm: 48
-              colors: [white]
-              source: Shopee
-              sellerUrl: https://shopee.vn/search?keyword=tab%20dau%20giuong
-      responses:
-        '201':
-          description: Product created.
-          headers:
-            Location: { schema: { type: string }, description: URL of the new product. }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Product' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
-
-  /api/catalog/products/{productId}:
-    parameters:
-      - { $ref: '#/components/parameters/ProductId' }
-    get:
-      tags: [Catalog]
-      summary: Get one product
-      operationId: getProduct
-      responses:
-        '200':
-          description: The product.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Product' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    put:
-      tags: [Catalog]
-      summary: Replace a product (admin)
-      operationId: updateProduct
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ProductInput' }
-      responses:
-        '200':
-          description: The updated product.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Product' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    delete:
-      tags: [Catalog]
-      summary: Delete a product (admin)
-      description: Also removes the product from every room's saved shortlist.
-      operationId: deleteProduct
-      security:
-        - ApiKeyAuth: []
-      responses:
-        '204': { description: Deleted. }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /api/catalog/products/{productId}/click:
-    parameters:
-      - { $ref: '#/components/parameters/ProductId' }
-    post:
-      tags: [Catalog]
-      summary: Record a seller-link open
-      description: Call this when the user taps "Buy". It increments the product's `linkClicks` counter and returns the seller URL to open. This is the measurable signal for assumption A6.
-      operationId: recordProductClick
-      responses:
-        '200':
-          description: Click recorded.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ClickResult' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /api/catalog/categories:
-    get:
-      tags: [Catalog]
-      summary: List categories with product counts
-      operationId: listCategories
-      responses:
-        '200':
-          description: Categories.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items:
-                      type: object
-                      required: [category, count]
-                      properties:
-                        category: { $ref: '#/components/schemas/Category' }
-                        count: { type: integer, example: 4 }
-
-  /api/catalog/styles:
-    get:
-      tags: [Catalog]
-      summary: List the supported styles with product counts
-      operationId: listStyles
-      responses:
-        '200':
-          description: Styles.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items:
-                      type: object
-                      required: [style, count]
-                      properties:
-                        style: { $ref: '#/components/schemas/Style' }
-                        count: { type: integer, example: 20 }
-
-  /api/rooms:
-    parameters:
-      - { $ref: '#/components/parameters/DeviceId' }
-    get:
-      tags: [Rooms]
-      summary: List this device's rooms
-      operationId: listRooms
-      responses:
-        '200':
-          description: Rooms owned by the device id, newest first.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items: { $ref: '#/components/schemas/Room' }
-    post:
-      tags: [Rooms]
-      summary: Create a room plan
-      description: Step 1 of the core path. Room size and budget are typed by the user.
-      operationId: createRoom
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/RoomInput' }
-            example:
-              name: My room at dorm B4
-              lengthM: 4
-              widthM: 3
-              budgetVnd: 3000000
-      responses:
-        '201':
-          description: Room created.
-          headers:
-            Location: { schema: { type: string }, description: URL of the new room. }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Room' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
-
-  /api/rooms/{roomId}:
-    parameters:
-      - { $ref: '#/components/parameters/RoomId' }
-    get:
-      tags: [Rooms]
-      summary: Get a room plan
-      operationId: getRoom
-      responses:
-        '200':
-          description: The room.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Room' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    patch:
-      tags: [Rooms]
-      summary: Update room name, size or budget
-      operationId: updateRoom
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/RoomPatch' }
-            example:
-              budgetVnd: 4500000
-      responses:
-        '200':
-          description: The updated room.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Room' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    delete:
-      tags: [Rooms]
-      summary: Delete a room and its shortlist
-      operationId: deleteRoom
-      responses:
-        '204': { description: Deleted. }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /api/rooms/{roomId}/analysis:
-    parameters:
-      - { $ref: '#/components/parameters/RoomId' }
-    put:
-      tags: [Rooms]
-      summary: Store the room profile (style, light, palette)
-      description: |
-        Stores the result that the **on-device model** produced, or the style the user picked manually when the model could not run or the user changed it. Only the result is sent; the photo never leaves the phone.
-        Calling it again replaces the previous analysis (for example, when the user changes the style).
-      operationId: putRoomAnalysis
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/AnalysisInput' }
-            example:
-              style: minimalism
-              lightLevel: bright
-              palette: ['#F5F0E6', '#C8B8A0', '#8A7F72']
-              confidence: 0.82
-              source: on-device
-      responses:
-        '200':
-          description: The room with its analysis.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Room' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /api/rooms/{roomId}/recommendations:
-    parameters:
-      - { $ref: '#/components/parameters/RoomId' }
-    get:
-      tags: [Rooms]
-      summary: Get catalog items that fit this room
-      description: |
-        Returns in-stock catalog items that **fit the room size** and cost no more than the **remaining budget** (budget minus the saved shortlist). If the room has a style, items of that style rank first and items of other styles are excluded unless `includeOtherStyles=true`.
-        Without an analysis, all styles are returned and `styleApplied` is `null`.
-      operationId: getRecommendations
-      parameters:
-        - { name: category, in: query, schema: { $ref: '#/components/schemas/Category' } }
-        - { name: includeOtherStyles, in: query, schema: { type: boolean, default: false } }
-        - name: sort
-          in: query
-          schema: { type: string, enum: [score, price_asc, price_desc], default: score }
-        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
-      responses:
-        '200':
-          description: Matched items.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RecommendationPage' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
-  /api/rooms/{roomId}/saved-items:
-    parameters:
-      - { $ref: '#/components/parameters/RoomId' }
-    get:
-      tags: [Rooms]
-      summary: Get the saved shortlist with budget totals
-      operationId: getSavedItems
-      responses:
-        '200':
-          description: The shortlist.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Shortlist' }
-        '404': { $ref: '#/components/responses/NotFound' }
-    post:
-      tags: [Rooms]
-      summary: Save an item to the shortlist
-      description: Adding an item that is already saved increases its quantity (maximum 10). Saving is allowed beyond the budget; the response sets `overBudget` to `true` so the app can warn the user.
-      operationId: addSavedItem
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/SavedItemInput' }
-            example:
-              productId: p001
-              quantity: 1
-      responses:
-        '201':
-          description: The updated shortlist.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Shortlist' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409':
-          description: The product is out of stock, or the shortlist already has 50 distinct items.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-
-  /api/rooms/{roomId}/saved-items/{productId}:
-    parameters:
-      - { $ref: '#/components/parameters/RoomId' }
-      - { $ref: '#/components/parameters/ProductId' }
-    delete:
-      tags: [Rooms]
-      summary: Remove an item from the shortlist
-      operationId: removeSavedItem
-      responses:
-        '200':
-          description: The updated shortlist.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Shortlist' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
+                  status:
+                    type: string
+                    example: ok
+                  uptimeSeconds:
+                    type: integer
+                    example: 120
+                  bootId:
+                    type: string
+                    format: uuid
+                    description: Changes on every process start. If it differs from the value seen before, the server restarted and in-memory jobs are gone.
+                  startedAt:
+                    type: string
+                    format: date-time
+                  analysisJobs:
+                    type: integer
+                    example: 0
   /api/analysis-jobs:
     post:
-      tags: [Analysis]
+      tags:
+        - Analysis
       summary: Start an AI room analysis job
       description: |
         Upload the room photo with the user's requirements. The call returns immediately with a `jobId`; poll `GET /api/analysis-jobs/{jobId}` for the outcome.
@@ -473,84 +61,163 @@ paths:
         * **Transport errors.** `502`, `503`, `504` (waking up or overloaded): retry the same request with the same key after 2, 4, 8 and 16 seconds, then show the Paused banner.
       operationId: createAnalysisJob
       parameters:
-        - { $ref: '#/components/parameters/IdempotencyKey' }
-        - { $ref: '#/components/parameters/DeviceId' }
-        - { $ref: '#/components/parameters/DebugScenarioPost' }
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/DeviceId'
+        - $ref: '#/components/parameters/DebugScenarioPost'
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [photo, consentAcceptedAt, budgetVnd, minItems, maxItems]
+              required:
+                - photo
+                - consentAcceptedAt
               additionalProperties: false
               properties:
-                photo: { type: string, format: binary, description: 'Room photo: JPEG, PNG or WebP, at most 3 MB.' }
-                consentAcceptedAt: { type: string, format: date-time, description: When the user accepted cloud processing of the photo. }
-                budgetVnd: { type: string, pattern: '^[0-9]{6,10}$', example: '3000000', description: 'Maximum budget in VND, digits only, 100000 to 1000000000. (Multipart fields are text, so numbers are sent as digit strings.)' }
-                minItems: { type: string, pattern: '^[0-9]{1,2}$', example: '3', description: 'Fewest items to buy, 1 to 20.' }
-                maxItems: { type: string, pattern: '^[0-9]{1,2}$', example: '6', description: 'Most items to buy, 1 to 20, not less than minItems.' }
-                style: { type: string, enum: [auto, minimalism, scandinavian, vintage], default: auto }
-                prompt: { type: string, maxLength: 500, description: Free text wishes from the user. }
-                excludeItems: { type: string, maxLength: 300, description: Comma-separated categories to skip. }
-                keepItems: { type: string, maxLength: 300, description: 'Comma-separated items to keep, for example `bed,desk`.' }
-                replaceItems: { type: string, maxLength: 300, description: Comma-separated items to replace. }
-                addItems: { type: string, maxLength: 300, description: Comma-separated items to add. }
-                roomId: { type: string, format: uuid, description: Optional link to a room created with `POST /api/rooms`. }
+                phase:
+                  type: string
+                  enum: [observe, needs, plan, full]
+                  default: full
+                  description: Observe the photo, generate needs from confirmed objects, or search using confirmed needs. Full runs all steps without review.
+                context:
+                  type: string
+                  maxLength: 20000
+                  description: JSON object containing detectedObjects for needs; detectedObjects, design and needs for plan.
+                photo:
+                  type: string
+                  format: binary
+                  description: 'Room photo: JPEG, PNG or WebP, at most 3 MB.'
+                consentAcceptedAt:
+                  type: string
+                  format: date-time
+                  description: When the user accepted cloud processing of the photo.
+                budgetVnd:
+                  type: string
+                  pattern: ^[0-9]{6,10}$
+                  example: '3000000'
+                  description: Required outside observe phase. Maximum budget in VND, digits only, 100000 to 1000000000. (Multipart fields are text, so numbers are sent as digit strings.)
+                minItems:
+                  type: string
+                  pattern: ^[0-9]{1,2}$
+                  example: '3'
+                  description: Required outside observe phase. Fewest items to buy, 1 to 12.
+                maxItems:
+                  type: string
+                  pattern: ^[0-9]{1,2}$
+                  example: '6'
+                  description: Required outside observe phase. Most items to buy, 1 to 12, not less than minItems.
+                style:
+                  type: string
+                  enum:
+                    - auto
+                    - minimalism
+                    - scandinavian
+                    - vintage
+                  default: auto
+                prompt:
+                  type: string
+                  maxLength: 500
+                  description: Free text wishes from the user.
+                excludeItems:
+                  type: string
+                  maxLength: 4200
+                  description: Comma-separated descriptions of existing objects to remove or omit.
+                keepItems:
+                  type: string
+                  maxLength: 4200
+                  description: Comma-separated descriptions of existing objects to keep.
+                replaceItems:
+                  type: string
+                  maxLength: 4200
+                  description: Comma-separated descriptions of existing objects to replace.
+                addItems:
+                  type: string
+                  maxLength: 4200
+                  description: Comma-separated descriptions of requested items to add.
       responses:
-        '202':
-          description: Job accepted. Start polling.
-          headers:
-            Location: { schema: { type: string }, description: URL of the job. }
-            Retry-After: { schema: { type: integer }, description: Seconds before the first poll. }
-            Idempotent-Replayed: { schema: { type: string, enum: ['false'] } }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Job' }
         '200':
           description: The same `Idempotency-Key` with the same content was already accepted; this is the existing job.
           headers:
-            Idempotent-Replayed: { schema: { type: string, enum: ['true'] } }
+            Idempotent-Replayed:
+              schema:
+                type: string
+                enum:
+                  - 'true'
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Job' }
+              schema:
+                $ref: '#/components/schemas/Job'
+        '202':
+          description: Job accepted. Start polling.
+          headers:
+            Location:
+              schema:
+                type: string
+              description: URL of the job.
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds before the first poll.
+            Idempotent-Replayed:
+              schema:
+                type: string
+                enum:
+                  - 'false'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
         '400':
           description: 'Invalid request. Codes: `VALIDATION_ERROR`, `PHOTO_REQUIRED`, `CONSENT_REQUIRED`, `IDEMPOTENCY_KEY_REQUIRED`.'
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-              example: { error: { code: CONSENT_REQUIRED, message: consentAcceptedAt must be the time the user accepted cloud processing (not in the future). } }
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: CONSENT_REQUIRED
+                  message: consentAcceptedAt must be the time the user accepted cloud processing (not in the future).
         '413':
           description: Photo larger than 3 MB (`PHOTO_TOO_LARGE`).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '415':
           description: The file is not a JPEG, PNG or WebP image (`UNSUPPORTED_MEDIA_TYPE`).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '422':
           description: The key was already used with different content (`IDEMPOTENCY_KEY_REUSED`). Generate a new key.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
-          description: 'Throttled (`TOO_MANY_REQUESTS` or `TOO_MANY_JOBS`). Wait `Retry-After` seconds.'
+          description: Throttled (`TOO_MANY_REQUESTS` or `TOO_MANY_JOBS`). Wait `Retry-After` seconds.
           headers:
-            Retry-After: { schema: { type: integer }, description: Seconds to wait. }
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '503': { $ref: '#/components/responses/Transient' }
-        '504': { $ref: '#/components/responses/Transient' }
-
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/Transient'
+        '504':
+          $ref: '#/components/responses/Transient'
   /api/analysis-jobs/{jobId}:
     parameters:
-      - { $ref: '#/components/parameters/JobId' }
-      - { $ref: '#/components/parameters/DeviceId' }
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/DeviceId'
     get:
-      tags: [Analysis]
+      tags:
+        - Analysis
       summary: Get the status of an analysis job
       description: |
         Poll while the app is in the foreground and has a network connection. Wait `pollAfterMs` between calls (2 s, then back off by 1.5x up to 8 s) and give up showing a spinner after 120 s of `Analyzing`: show "taking longer than expected" and keep polling in the background.
@@ -560,428 +227,456 @@ paths:
         '200':
           description: Current state of the job.
           headers:
-            Retry-After: { schema: { type: integer }, description: Present while the job is not finished. }
+            Retry-After:
+              schema:
+                type: integer
+              description: Present while the job is not finished.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Job' }
+              schema:
+                $ref: '#/components/schemas/Job'
         '404':
           description: Unknown or expired job (`JOB_NOT_FOUND`).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
-        '503': { $ref: '#/components/responses/Transient' }
-        '504': { $ref: '#/components/responses/Transient' }
-
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/Transient'
+        '504':
+          $ref: '#/components/responses/Transient'
   /api/analysis-jobs/{jobId}/retry:
     parameters:
-      - { $ref: '#/components/parameters/JobId' }
-      - { $ref: '#/components/parameters/DeviceId' }
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/DeviceId'
     post:
-      tags: [Analysis]
+      tags:
+        - Analysis
       summary: Retry a failed job
       description: |
         Starts a new attempt on the same job and reuses the stored photo (no second upload). Calling it while the job is already running, or after it succeeded, changes nothing and returns the current job with `200`, so a double tap is safe.
-        A `rejected` job, or a failure with `retryable = false`, returns `409 JOB_NOT_RETRYABLE`.
+        A `rejected` job, or a failure with `retryable = false`, returns `409 JOB_NOT_RETRYABLE`. Live retry images are retained for up to 2 minutes after a retryable failure, with at most 3 attempts per job.
       operationId: retryAnalysisJob
       parameters:
-        - { $ref: '#/components/parameters/DebugScenarioRetry' }
+        - $ref: '#/components/parameters/DebugScenarioRetry'
       responses:
-        '202':
-          description: A new attempt started.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Job' }
         '200':
           description: Nothing to retry; this is the current job.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Job' }
+              schema:
+                $ref: '#/components/schemas/Job'
+        '202':
+          description: A new attempt started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
         '404':
           description: Unknown or expired job (`JOB_NOT_FOUND`).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: The job cannot be retried (`JOB_NOT_RETRYABLE`).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '429': { $ref: '#/components/responses/TooManyRequests' }
-
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 components:
-  securitySchemes:
-    ApiKeyAuth:
-      type: apiKey
-      in: header
-      name: x-api-key
-      description: Required for catalog write operations. Demo key is `nestdecor-demo-key`.
   parameters:
-    ProductId:
-      name: productId
-      in: path
-      required: true
-      description: Product id such as `p001`.
-      schema: { type: string, pattern: '^p[0-9]{3,6}$', example: p001 }
-    RoomId:
-      name: roomId
-      in: path
-      required: true
-      description: Room id returned by `POST /api/rooms`.
-      schema: { type: string, format: uuid }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
       required: true
       description: One UUID per user action. Reuse it only to repeat the same request.
-      schema: { type: string, minLength: 16, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$', example: 6f1c2a54-3d0e-4a8b-9f27-1c5d7b8e9a10 }
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 64
+        pattern: ^[A-Za-z0-9_-]+$
+        example: 6f1c2a54-3d0e-4a8b-9f27-1c5d7b8e9a10
     JobId:
       name: jobId
       in: path
       required: true
-      schema: { type: string, format: uuid }
+      schema:
+        type: string
+        format: uuid
     DebugScenarioPost:
       name: X-Debug-Scenario
       in: header
       required: false
-      description: 'Testing only (disabled when `ENABLE_DEBUG_SCENARIOS=false`). Forces the outcome of the job, or fails the request itself with `http_429`, `http_503` or `http_504`.'
-      schema: { type: string, enum: [ok, slow, ai_timeout, ai_rate_limited, ai_invalid_output, upstream_error, rejected_dark, rejected_blurry, rejected_not_room, http_429, http_503, http_504] }
+      description: Testing only (disabled when `ENABLE_DEBUG_SCENARIOS=false`). Forces the outcome of the job, or fails the request itself with `http_429`, `http_503` or `http_504`.
+      schema:
+        type: string
+        enum:
+          - ok
+          - slow
+          - ai_timeout
+          - ai_rate_limited
+          - ai_invalid_output
+          - upstream_error
+          - rejected_dark
+          - rejected_blurry
+          - rejected_not_room
+          - http_429
+          - http_503
+          - http_504
     DebugScenarioRetry:
       name: X-Debug-Scenario
       in: header
       required: false
       description: Testing only. Outcome of the new attempt (default `ok`).
-      schema: { type: string, enum: [ok, slow, ai_timeout, ai_rate_limited, ai_invalid_output, upstream_error, rejected_dark, rejected_blurry, rejected_not_room] }
+      schema:
+        type: string
+        enum:
+          - ok
+          - slow
+          - ai_timeout
+          - ai_rate_limited
+          - ai_invalid_output
+          - upstream_error
+          - rejected_dark
+          - rejected_blurry
+          - rejected_not_room
     DeviceId:
       name: X-Device-Id
       in: header
       required: false
       description: Anonymous device identifier generated by the app. Defaults to `anonymous`.
-      schema: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', example: demo-device }
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: ^[A-Za-z0-9._-]+$
+        example: demo-device
   responses:
-    BadRequest:
-      description: The request is invalid.
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
-          example:
-            error: { code: VALIDATION_ERROR, message: 'request/body/lengthM must be >= 0.5' }
-    Unauthorized:
-      description: Missing or wrong `x-api-key`.
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
-          example:
-            error: { code: UNAUTHORIZED, message: A valid x-api-key header is required. }
-    NotFound:
-      description: The resource does not exist.
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
-          example:
-            error: { code: NOT_FOUND, message: Resource not found. }
     TooManyRequests:
       description: Rate limit exceeded.
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+          schema:
+            $ref: '#/components/schemas/Error'
     Transient:
-      description: 'Hosting proxy or server not ready (waking up from sleep, overloaded). Retry the same request with the same `Idempotency-Key` after 2, 4, 8 and 16 seconds.'
+      description: Hosting proxy or server not ready (waking up from sleep, overloaded). Retry the same request with the same `Idempotency-Key` after 2, 4, 8 and 16 seconds.
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+          schema:
+            $ref: '#/components/schemas/Error'
   schemas:
     Error:
       type: object
-      required: [error]
+      required:
+        - error
       properties:
         error:
           type: object
-          required: [code, message]
+          required:
+            - code
+            - message
           properties:
-            code: { type: string, example: NOT_FOUND }
-            message: { type: string }
+            code:
+              type: string
+              example: NOT_FOUND
+            message:
+              type: string
     AnalysisProgress:
       type: object
       description: Latest snapshot of the current iterative attempt. Present after room analysis until completion.
       additionalProperties: false
-      required: [phase, groups, budgetVnd, remainingVnd, skipped, chosen]
+      required:
+        - phase
+        - needs
+        - budgetVnd
+        - remainingVnd
+        - skipped
+        - chosen
       properties:
-        phase: { type: string, enum: [planning, searching, comparing, placing] }
-        groups: { type: array, items: { type: string }, minItems: 1, maxItems: 12 }
-        round: { type: integer, minimum: 1 }
-        attempt: { type: integer, minimum: 1, maximum: 2 }
-        category: { type: string }
-        finished: { type: integer, minimum: 0 }
-        searches: { type: integer, minimum: 1 }
-        candidates: { type: integer, minimum: 0 }
-        budgetVnd: { type: integer, minimum: 1 }
-        remainingVnd: { type: integer, minimum: 0 }
-        skipped: { type: array, items: { type: string } }
+        phase:
+          type: string
+          enum:
+            - planning
+            - searching
+            - comparing
+            - placing
+        needs:
+          type: array
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+          minItems: 1
+          maxItems: 12
+        round:
+          type: integer
+          minimum: 1
+        attempt:
+          type: integer
+          minimum: 1
+          maximum: 2
+        needId:
+          type: string
+        label:
+          type: string
+        finished:
+          type: integer
+          minimum: 0
+        searches:
+          type: integer
+          minimum: 1
+        candidates:
+          type: integer
+          minimum: 0
+        budgetVnd:
+          type: integer
+          minimum: 1
+        remainingVnd:
+          type: integer
+          minimum: 0
+        skipped:
+          type: array
+          items:
+            type: string
         chosen:
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [id, category, title, priceVnd]
+            required:
+              - id
+              - needId
+              - title
+              - priceVnd
             properties:
-              id: { type: string }
-              category: { type: string }
-              title: { type: string }
-              priceVnd: { type: integer, minimum: 1 }
-              imageUrl: { type: string }
+              id:
+                type: string
+              needId:
+                type: string
+              title:
+                type: string
+              priceVnd:
+                type: integer
+                minimum: 1
+              imageUrl:
+                type: string
     Job:
       type: object
-      required: [jobId, status, clientState, attempt, stage, pollAfterMs, createdAt, updatedAt, expiresAt]
+      required:
+        - jobId
+        - status
+        - clientState
+        - attempt
+        - stage
+        - pollAfterMs
+        - createdAt
+        - updatedAt
+        - expiresAt
       properties:
-        jobId: { type: string, format: uuid }
-        roomId: { type: string, format: uuid }
-        status: { type: string, enum: [queued, running, succeeded, rejected, failed] }
-        clientState: { type: string, enum: [Analyzing, Succeeded, Rejected, Failed], description: The app state this status maps to. }
-        attempt: { type: integer, minimum: 1, description: Increases with every retry. }
-        stage: { type: string, enum: [queued, analyzing, searching, optimizing, evaluating, validating, done], description: For the progress label. }
-        progress: { $ref: '#/components/schemas/AnalysisProgress' }
-        elapsedMs: { type: integer, minimum: 0, description: Elapsed milliseconds of this non-terminal attempt. }
-        pollAfterMs: { type: integer, description: Milliseconds to wait before the next poll. 0 when the job is finished. }
-        createdAt: { type: string, format: date-time }
-        updatedAt: { type: string, format: date-time }
-        expiresAt: { type: string, format: date-time, description: The job and its result are deleted after this time. }
-        result: { $ref: '#/components/schemas/AnalysisResult' }
+        jobId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - queued
+            - running
+            - succeeded
+            - rejected
+            - failed
+        clientState:
+          type: string
+          enum:
+            - Analyzing
+            - Succeeded
+            - Rejected
+            - Failed
+          description: The app state this status maps to.
+        attempt:
+          type: integer
+          minimum: 1
+          description: Increases with every retry.
+        stage:
+          type: string
+          enum:
+            - queued
+            - analyzing
+            - searching
+            - optimizing
+            - evaluating
+            - validating
+            - done
+          description: For the progress label.
+        progress:
+          $ref: '#/components/schemas/AnalysisProgress'
+        elapsedMs:
+          type: integer
+          minimum: 0
+          description: Elapsed milliseconds of this non-terminal attempt.
+        pollAfterMs:
+          type: integer
+          description: Milliseconds to wait before the next poll. 0 when the job is finished.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: The job and its result are deleted after this time.
+        result:
+          $ref: '#/components/schemas/AnalysisResult'
         rejection:
           type: object
-          required: [code, message]
+          required:
+            - code
+            - message
           properties:
-            code: { type: string, enum: [NOT_A_ROOM, TOO_DARK, TOO_BLURRY] }
-            message: { type: string, description: 'Plain-language reason, safe to show to the user.' }
+            code:
+              type: string
+              enum:
+                - NOT_A_ROOM
+                - TOO_DARK
+                - TOO_BLURRY
+            message:
+              type: string
+              description: Plain-language reason, safe to show to the user.
         error:
           type: object
-          required: [code, message, retryable]
+          required:
+            - code
+            - message
+            - retryable
           properties:
-            code: { type: string, enum: [AI_TIMEOUT, AI_RATE_LIMITED, AI_INVALID_OUTPUT, UPSTREAM_ERROR, BUDGET_INFEASIBLE, ITEM_COUNT_INFEASIBLE, REQUIRED_PRODUCT_UNAVAILABLE, NO_SUITABLE_BUNDLE, INVALID_IMAGE, UNSUPPORTED_CATEGORY, INVALID_PREFERENCES] }
-            message: { type: string }
-            retryable: { type: boolean }
+            code:
+              type: string
+              enum:
+                - AI_TIMEOUT
+                - AI_RATE_LIMITED
+                - AI_INVALID_OUTPUT
+                - UPSTREAM_ERROR
+                - NO_SUITABLE_BUNDLE
+                - INVALID_IMAGE
+                - INVALID_PREFERENCES
+            message:
+              type: string
+            retryable:
+              type: boolean
     AnalysisResult:
       type: object
-      required: [style, lightLevel, palette, detectedObjects, quality, disclaimer, source]
+      required:
+        - detectedObjects
+        - disclaimer
+        - source
       properties:
-        style: { $ref: '#/components/schemas/Style' }
-        lightLevel: { type: string, enum: [dim, normal, bright] }
-        palette:
-          type: array
-          items: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
-          minItems: 1
-          maxItems: 6
         detectedObjects:
           type: array
           items:
             type: object
-            required: [id, label, category, confidence]
+            required:
+              - id
+              - label
             properties:
-              id: { type: string, example: o1 }
-              label: { type: string, example: Desk }
-              category: { $ref: '#/components/schemas/Category' }
-              confidence: { type: number, minimum: 0, maximum: 1 }
-        quality:
-          type: object
-          required: [brightness, sharpness]
-          properties:
-            brightness: { type: number, minimum: 0, maximum: 1 }
-            sharpness: { type: number, minimum: 0, maximum: 1 }
-        disclaimer: { type: string }
-        roomSummary: { type: string }
-        needs: { type: array, items: { type: object } }
+              id:
+                type: string
+                example: o1
+              label:
+                type: string
+                example: Ghế cạnh cửa sổ
+        disclaimer:
+          type: string
+        design:
+          type: string
+        needs:
+          type: array
+          items:
+            type: object
         plan:
           type: object
-          description: Live only. Up to 12 distinct shopping categories. IDs are separate from the static catalog.
-          required: [selectedBundleId, summary, totalVnd, budgetVnd, items, warnings]
+          description: Live only. Up to 12 independent shopping needs.
+          required:
+            - selectedBundleId
+            - summary
+            - totalVnd
+            - budgetVnd
+            - items
+            - warnings
           properties:
-            selectedBundleId: { type: string }
-            summary: { type: string }
-            totalVnd: { type: integer }
-            budgetVnd: { type: integer }
-            warnings: { type: array, items: { type: string } }
+            selectedBundleId:
+              type: string
+            summary:
+              type: string
+            totalVnd:
+              type: integer
+            budgetVnd:
+              type: integer
+            warnings:
+              type: array
+              items:
+                type: string
             items:
               type: array
               items:
                 type: object
-                required: [id, title, priceVnd, productUrl, placement]
+                required:
+                  - id
+                  - needId
+                  - needLabel
+                  - title
+                  - priceVnd
+                  - productUrl
+                  - placement
                 properties:
-                  id: { type: string }
-                  title: { type: string }
-                  priceVnd: { type: integer }
-                  productUrl: { type: string }
-                  imageUrl: { type: string }
-                  alternatives: { type: array, maxItems: 5, items: { type: object }, description: Other offers for the same need. Optional fit explains the match. Recalculate the total before swapping because it may exceed budget. }
+                  id:
+                    type: string
+                  title:
+                    type: string
+                  needId:
+                    type: string
+                  needLabel:
+                    type: string
+                  priceVnd:
+                    type: integer
+                  productUrl:
+                    type: string
+                  imageUrl:
+                    type: string
+                  alternatives:
+                    type: array
+                    maxItems: 5
+                    items:
+                      type: object
+                    description: Other offers for the same need. Optional fit explains the match. Recalculate the total before swapping because it may exceed budget.
                   placement:
                     type: object
                     properties:
-                      anchorX: { type: number, nullable: true }
-                      anchorY: { type: number, nullable: true }
-                      placementHint: { type: string }
-                      status: { type: string, enum: [suggested, uncertain] }
-        source: { type: string, enum: [mock, gemini], description: Which provider produced the result. }
-    Category:
-      type: string
-      enum: [bed, mattress, wardrobe, desk, chair, shelf, lamp, rug, curtain, storage, mirror, table]
-    Style:
-      type: string
-      enum: [minimalism, scandinavian, vintage]
-    Source:
-      type: string
-      enum: [Shopee, Tiki, Workshop, Facebook Marketplace, Other]
-    ProductInput:
-      type: object
-      required: [name, category, styles, priceVnd, widthCm, depthCm, heightCm, source, sellerUrl]
-      additionalProperties: false
-      properties: &productProps
-        name: { type: string, minLength: 2, maxLength: 120 }
-        category: { $ref: '#/components/schemas/Category' }
-        styles:
-          type: array
-          minItems: 1
-          uniqueItems: true
-          items: { $ref: '#/components/schemas/Style' }
-        priceVnd: { type: integer, minimum: 1000, maximum: 1000000000 }
-        widthCm: { type: number, minimum: 1, maximum: 1000 }
-        depthCm: { type: number, minimum: 1, maximum: 1000 }
-        heightCm: { type: number, minimum: 1, maximum: 1000 }
-        colors:
-          type: array
-          maxItems: 10
-          items: { type: string, maxLength: 40 }
-        source: { $ref: '#/components/schemas/Source' }
-        sellerUrl: { type: string, format: uri, maxLength: 500 }
-        imageUrl: { type: string, format: uri, maxLength: 500, nullable: true }
-        inStock: { type: boolean, default: true }
-    Product:
-      type: object
-      required: [id, name, category, styles, priceVnd, widthCm, depthCm, heightCm, source, sellerUrl, linkClicks, updatedAt]
-      properties:
-        <<: *productProps
-        id: { type: string, example: p001 }
-        linkClicks: { type: integer, minimum: 0, example: 0 }
-        updatedAt: { type: string, format: date-time }
-    ProductPage:
-      type: object
-      required: [items, page, limit, total]
-      properties:
-        items:
-          type: array
-          items: { $ref: '#/components/schemas/Product' }
-        page: { type: integer }
-        limit: { type: integer }
-        total: { type: integer }
-    ClickResult:
-      type: object
-      required: [productId, sellerUrl, linkClicks]
-      properties:
-        productId: { type: string }
-        sellerUrl: { type: string, format: uri }
-        linkClicks: { type: integer }
-    RoomInput:
-      type: object
-      required: [lengthM, widthM, budgetVnd]
-      additionalProperties: false
-      properties:
-        name: { type: string, minLength: 1, maxLength: 80 }
-        lengthM: { type: number, minimum: 0.5, maximum: 30, description: Room length in metres. }
-        widthM: { type: number, minimum: 0.5, maximum: 30, description: Room width in metres. }
-        budgetVnd: { type: integer, minimum: 0, maximum: 1000000000, description: Total budget in VND. }
-    RoomPatch:
-      type: object
-      minProperties: 1
-      additionalProperties: false
-      properties:
-        name: { type: string, minLength: 1, maxLength: 80 }
-        lengthM: { type: number, minimum: 0.5, maximum: 30 }
-        widthM: { type: number, minimum: 0.5, maximum: 30 }
-        budgetVnd: { type: integer, minimum: 0, maximum: 1000000000 }
-    AnalysisInput:
-      type: object
-      required: [style, source]
-      additionalProperties: false
-      properties: &analysisProps
-        style: { $ref: '#/components/schemas/Style' }
-        lightLevel: { type: string, enum: [dark, dim, normal, bright] }
-        palette:
-          type: array
-          maxItems: 6
-          items: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
-          description: Dominant colours as hex codes.
-        confidence: { type: number, minimum: 0, maximum: 1, description: Model confidence. Omit for manual choices. }
+                      anchorX:
+                        type: number
+                        nullable: true
+                      anchorY:
+                        type: number
+                        nullable: true
+                      placementHint:
+                        type: string
+                      status:
+                        type: string
+                        enum:
+                          - suggested
+                          - uncertain
         source:
           type: string
-          enum: [on-device, manual]
-          description: '`on-device` when the model produced it, `manual` when the user chose or changed the style.'
-    Analysis:
-      type: object
-      nullable: true
-      required: [style, source, analysedAt]
-      properties:
-        <<: *analysisProps
-        analysedAt: { type: string, format: date-time }
-    Room:
-      type: object
-      required: [id, lengthM, widthM, areaM2, budgetVnd, analysis, createdAt, updatedAt]
-      properties:
-        id: { type: string, format: uuid }
-        name: { type: string }
-        lengthM: { type: number }
-        widthM: { type: number }
-        areaM2: { type: number, description: 'lengthM x widthM, rounded to 2 decimals.' }
-        budgetVnd: { type: integer }
-        analysis: { $ref: '#/components/schemas/Analysis' }
-        createdAt: { type: string, format: date-time }
-        updatedAt: { type: string, format: date-time }
-    Recommendation:
-      type: object
-      required: [product, fitsRoom, styleMatch, score]
-      properties:
-        product: { $ref: '#/components/schemas/Product' }
-        fitsRoom: { type: boolean, example: true }
-        styleMatch: { type: boolean }
-        score: { type: integer, minimum: 0, maximum: 100 }
-    RecommendationPage:
-      type: object
-      required: [roomId, styleApplied, budgetVnd, savedTotalVnd, budgetRemainingVnd, items, page, limit, total]
-      properties:
-        roomId: { type: string, format: uuid }
-        styleApplied: { type: string, nullable: true, enum: [minimalism, scandinavian, vintage, null] }
-        budgetVnd: { type: integer }
-        savedTotalVnd: { type: integer }
-        budgetRemainingVnd: { type: integer }
-        hint:
-          type: string
-          description: Present when the list is empty, with a suggestion for the user.
-        items:
-          type: array
-          items: { $ref: '#/components/schemas/Recommendation' }
-        page: { type: integer }
-        limit: { type: integer }
-        total: { type: integer }
-    SavedItemInput:
-      type: object
-      required: [productId]
-      additionalProperties: false
-      properties:
-        productId: { type: string, pattern: '^p[0-9]{3,6}$' }
-        quantity: { type: integer, minimum: 1, maximum: 10, default: 1 }
-    SavedLine:
-      type: object
-      required: [product, quantity, lineTotalVnd]
-      properties:
-        product: { $ref: '#/components/schemas/Product' }
-        quantity: { type: integer }
-        lineTotalVnd: { type: integer }
-    Shortlist:
-      type: object
-      required: [roomId, items, totalVnd, budgetVnd, budgetRemainingVnd, overBudget]
-      properties:
-        roomId: { type: string, format: uuid }
-        items:
-          type: array
-          items: { $ref: '#/components/schemas/SavedLine' }
-        totalVnd: { type: integer }
-        budgetVnd: { type: integer }
-        budgetRemainingVnd: { type: integer, description: Can be negative when over budget. }
-        overBudget: { type: boolean }
+          enum:
+            - mock
+            - gemini
+          description: Which provider produced the result.

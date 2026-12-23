@@ -1,24 +1,37 @@
-# AI Assistance Disclosure — NestDecor (L01_DomDom)
+# AI Assistance Disclosure — NestDecor
 
-Tài liệu này khai báo việc sử dụng công cụ AI trong quá trình phát triển dự án **NestDecor** (CO3043 – Assignment 3), tuân thủ quy định khai báo minh bạch theo từng module/file.
+**Học phần:** CO3043 – Mobile Application Development  
+**Nhóm:** L01-DomDom  
+**Phạm vi:** Assignment 3, mã nguồn tích hợp và tài liệu dự án.
 
-## Thang mức độ sử dụng AI
-- **L0:** Không sử dụng AI (sinh viên tự thiết kế và viết hoàn toàn).
-- **L1:** Hỗ trợ nhẹ (giải thích khái niệm, rà lỗi chính tả/cú pháp, gợi ý kiểm thử).
-- **L2:** Hỗ trợ một phần (sinh đoạn mã mẫu/khung cấu trúc; sinh viên tự chỉnh sửa, tích hợp và kiểm chứng).
-- **L3:** Sinh phần lớn nội dung/mã nguồn (sinh viên định hướng kiến trúc, rà soát bảo mật/logic và kiểm thử kỹ trước khi giữ lại).
+Nhóm sử dụng công cụ AI để hỗ trợ thiết kế, triển khai, tái cấu trúc mã nguồn, viết kiểm thử và soạn tài liệu.
 
-## Bảng khai báo theo module
+## Mức độ sử dụng
 
-| Thành phần / Đường dẫn | Mô tả | Mức AI | Phần sinh viên tự làm & kiểm chứng | Phụ trách | Commit / PR liên quan |
-| :--- | :--- | :---: | :--- | :--- | :--- |
-| `src/` (Analysis jobs contract) | Thiết kế & cài đặt `jobId`, `Idempotency-Key`, retry và `bootId` xử lý cold-start | L2 *(cập nhật nếu khác)* | Rà soát mã lỗi (`429`/`504`), kiểm thử tạo job trùng và hành vi restart trên Render | Thịnh | `097653b` |
-| `mobile/src/types/draft.ts` | Định nghĩa schema `RoomDraft` (kèm `consentAccepted`, `consentTimestamp`, `imageMissing`, `step`, `jobId`, `idempotencyKey`) | L2 | Điều chỉnh trường dữ liệu khớp với flow A2 và backend contract | Bảo | *(điền commit sau khi push)* |
-| `mobile/src/services/draftStorage.ts` | Copy ảnh ra khỏi cache sang `documentDirectory`, xóa ảnh cũ, kiểm tra file tồn tại khi khôi phục | L2 | Gắn API của project, test ca kill app (T2) và mất file ảnh (T11) | Bảo | *(điền commit sau khi push)* |
-| `mobile/src/hooks/useDraftAutoSave.ts` | Auto-save JSON draft với debounce 400ms và flush khi app xuống nền (`AppState`) | L2 | Kiểm thử chuyển nền/mở lại app, xác nhận không mất thay đổi | Bảo | *(điền commit sau khi push)* |
-| `mobile/` (UI màn hình & tương tác) | Hiện thực hóa giao diện khớp Figma A2 và các trạng thái loading/empty/error/offline/quyền camera | *(cập nhật)* | *(cập nhật sau khi hoàn thiện)* | Đức | *(điền commit sau khi push)* |
-| `docs/` & `README.md` | Hướng dẫn chạy, tài liệu API contract, minh chứng kiểm thử T1–T12 | L1 | Đối chiếu thực tế với repo, ẩn secret/key, kiểm tra link ẩn danh | Bảo & Phương | *(điền commit sau khi push)* |
+| Mức | Định nghĩa |
+| --- | --- |
+| L0 | Không sử dụng AI. |
+| L1 | AI giải thích, gợi ý hoặc rà soát nội dung do sinh viên thực hiện. |
+| L2 | AI hỗ trợ một phần triển khai; sinh viên chỉnh sửa, tích hợp và kiểm chứng. |
+| L3 | AI sinh phần lớn mã nguồn hoặc nội dung; sinh viên định hướng, rà soát và kiểm chứng. |
 
-## Cam kết bảo mật & kiểm chứng
-- Không gửi API key, mật khẩu, signing keystore hoặc dữ liệu cá nhân của người dùng thử nghiệm cho công cụ AI.
-- Toàn bộ mã nguồn do AI gợi ý đều được thành viên phụ trách đọc hiểu, chỉnh sửa theo yêu cầu dự án và kiểm thử trước khi đưa vào nhánh chính.
+## Khai báo theo thành phần
+
+| Thành phần | Mức AI | Phạm vi hỗ trợ và công việc của nhóm | Phụ trách |
+| --- | --- | --- | --- |
+| `src/app.js`, `src/jobs.js`, `src/openapi.yaml` | L2 | Hợp đồng job bất đồng bộ, idempotency và retry; rà soát khi tích hợp với ứng dụng | Thịnh |
+| `src/ai/`, `src/liveAnalysis.js` | L3 | AI hỗ trợ phần lớn triển khai pipeline, tách các giai đoạn nhận diện, xác nhận nhu cầu và tìm sản phẩm, và tái cấu trúc; nhóm định hướng thuật toán, lựa chọn nhà cung cấp, điều chỉnh prompt và kiểm thử | Đức |
+| `mobile/src/types/draft.ts`, `mobile/src/services/draftStorage.ts`, `mobile/src/hooks/useDraftAutoSave.ts` | L2 | Schema bản nháp, lưu ảnh và tự động lưu; tích hợp với luồng khôi phục | Bảo |
+| `mobile/App.tsx`, `mobile/src/ui/`, các hook và API client | L2 | AI hỗ trợ giao diện, trạng thái tiến trình, tích hợp pipeline và clean-up; nhóm rà soát trải nghiệm và hành vi ứng dụng | Đức và nhóm |
+| `mobile/src/monitoring/` | L2 | AI hỗ trợ triển khai bộ ghi sự kiện, tích hợp Sentry/PostHog và tổng hợp chỉ số; nhóm lựa chọn công cụ, chạy kiểm thử và tích hợp | Thịnh |
+| `test/`, các test trong `mobile/src/` | L2 | AI hỗ trợ sinh và cập nhật ca kiểm thử theo hợp đồng hiện tại; nhóm chạy và đánh giá kết quả | Nhóm |
+| `README.md`, `mobile/README.md`, `docs/`, tài liệu này | L3 | AI soạn lại tài liệu dựa trên mã nguồn và tài liệu trước đó; nhóm xác nhận nội dung, phân công và minh chứng | Nhóm |
+
+Hợp đồng API ban đầu và bản triển khai tham chiếu có hỗ trợ từ Claude. Quá trình phát triển và tích hợp tiếp theo có hỗ trợ từ ChatGPT.
+
+## Kiểm chứng và bảo mật
+
+- Thành viên phụ trách xác nhận mức độ AI và các minh chứng kiểm thử thực tế trước khi nộp.
+- Nhóm chịu trách nhiệm về tính chính xác, khả năng hoạt động và nội dung cuối cùng của sản phẩm, kể cả các phần do AI gợi ý hoặc sinh ra.
+- Không đưa API key, mật khẩu, signing keystore hoặc dữ liệu cá nhân của người tham gia thử nghiệm vào mã nguồn công khai hay tài liệu khai báo.
+- Phân biệt kết quả kiểm thử tự động, kiểm thử với mock và kiểm thử live/native; không công bố kết quả hoặc số liệu chưa được xác minh.

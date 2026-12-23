@@ -30,8 +30,6 @@ export interface ApiResultInfo {
 
 /**
  * Wraps one HTTP call and emits an `api_request` event with status and duration.
- * Works with the reference client in docs/nestdecor-client.ts (ApiError has
- * `status` and `code`) and with any other fetch wrapper.
  */
 export async function withApiTelemetry<T>(
     track: TrackFn,

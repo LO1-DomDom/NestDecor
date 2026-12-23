@@ -5,7 +5,6 @@ import {
   Pressable,
   ScrollView,
   Image,
-  ImageBackground,
   ActivityIndicator,
   BackHandler,
   Platform,
@@ -22,8 +21,12 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRoomFlow } from './src/hooks/useRoomFlow';
 import { useJobPoller } from './src/hooks/useJobPoller';
 import { useDraftAutoSave } from './src/hooks/useDraftAutoSave';
-import { createEmptyDraft, RoomDraft } from './src/types/draft';
-import { Saved, Result, cost, money } from './src/types/plan';
+import {
+  createEmptyDraft,
+  RoomDraft,
+  advancePhase,
+} from './src/types/draft';
+import { Saved, readSavedPlans } from './src/types/plan';
 import {
   loadDraftWithCheck,
   saveDraftJson,
@@ -38,33 +41,21 @@ import {
   uploadRoomJob,
 } from './src/services/analysisApi';
 import { transitionDraft } from './src/state/flowMachine';
-import {
-  Button,
-  green,
-  hero,
-  ink,
-  Link,
-  mint,
-  muted,
-  paper,
-  s,
-  Styles,
-} from './src/ui/kit';
+import { Button, green, hero, ink, Link, paper, s } from './src/ui/kit';
 import Plan from './src/ui/Plan';
-import Progress, { statusText } from './src/ui/Progress';
+import Progress from './src/ui/Progress';
+import Browse from './src/ui/Browse';
+import Tabs, { Tab } from './src/ui/Tabs';
 import Form from './src/ui/Form';
-import { initMonitoring, loadConfig, track, wrapRootComponent, MonitoringDebugPanel } from './src/monitoring';
+import {
+  initMonitoring,
+  loadConfig,
+  track,
+  wrapRootComponent,
+  MonitoringDebugPanel,
+} from './src/monitoring';
 
 const storage = 'nestdecor.saved.v1';
-function empty(deviceId?: string): RoomDraft {
-  return {
-    ...createEmptyDraft(undefined, deviceId),
-    budget: 3000000,
-    minItems: 4,
-    maxItems: 6,
-    style: 'minimalism',
-  };
-}
 function message(e: unknown) {
   if (e instanceof Error && e.message === 'DRAFT_STORAGE')
     return 'Không lưu được bản nháp. Hãy kiểm tra dung lượng.';
@@ -78,14 +69,23 @@ function App() {
   const router = useRouter();
   const { tab } = useLocalSearchParams<{ tab?: string }>();
   const screen = tab === 'saved' ? 'saved' : tab === 'room' ? 'room' : 'home';
-  const { draft: d, setDraft, triggerUpload, dispatch, telemetry } = useRoomFlow(empty());
+  const {
+    draft: d,
+    setDraft,
+    triggerUpload,
+    dispatch,
+    telemetry,
+  } = useRoomFlow(createEmptyDraft);
   const resultSeen = useRef<string | null>(null);
   const interrupted = useRef(false);
   const [monitorPanel, setMonitorPanel] = useState(false);
-  const monitoringDebug = __DEV__ || process.env.EXPO_PUBLIC_MONITORING_DEBUG === 'true';
-  useEffect(() => { void initMonitoring().catch(() => {}); }, []);
-  const [loaded, load] = useState(false),
-    [offline, network] = useState(false),
+  const monitoringDebug =
+    __DEV__ || process.env.EXPO_PUBLIC_MONITORING_DEBUG === 'true';
+  useEffect(() => {
+    void initMonitoring().catch(() => {});
+  }, []);
+  const [loaded, setLoaded] = useState(false),
+    [offline, setOffline] = useState(false),
     [lastJob, setLastJob] = useState<JobStatusResponse>();
   const job = lastJob?.jobId === d.jobId ? lastJob : undefined;
   const [busy, wait] = useState(false),
@@ -99,7 +99,7 @@ function App() {
   const [fresh, setFresh] = useState(false);
   const [savedError, saveError] = useState(false);
   const running = d.step === 'Uploading' || d.step === 'Analyzing';
-  const go = (next: string) => {
+  const go = (next: Tab) => {
     router.setParams({ tab: next });
     open(null);
     setFresh(false);
@@ -120,7 +120,7 @@ function App() {
   useEffect(() => {
     const handler = BackHandler.addEventListener('hardwareBackPress', () => {
       if (busy) return true;
-      if (screen === 'home') return false;
+      if (screen === 'home' && !opened) return false;
       back();
       return true;
     });
@@ -128,7 +128,7 @@ function App() {
   });
   useEffect(() => {
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      const refresh = () => network(window.navigator.onLine === false);
+      const refresh = () => setOffline(window.navigator.onLine === false);
       refresh();
       window.addEventListener('online', refresh);
       window.addEventListener('offline', refresh);
@@ -138,7 +138,7 @@ function App() {
       };
     }
     return NetInfo.addEventListener((n) =>
-      network(n.isConnected === false || n.isInternetReachable === false),
+      setOffline(n.isConnected === false || n.isInternetReachable === false),
     );
   }, []);
   useEffect(() => {
@@ -147,26 +147,46 @@ function App() {
       try {
         const old = await loadDraftWithCheck();
         if (old && active) {
-          let restored = { ...empty(old.deviceId), ...old };
+          let restored = {
+            ...createEmptyDraft(undefined, old.deviceId),
+            ...old,
+          };
+          if (!old.phase) {
+            if (old.step === 'Succeeded' && old.result?.plan) restored.phase = 'plan';
+            else restored = {
+              ...restored,
+              phase: 'observe',
+              jobId: null,
+              idempotencyKey: null,
+              result: undefined,
+              choices: {},
+              objectActions: {},
+              step: old.consentAccepted ? 'Ready' : 'ConsentPending',
+            };
+          }
           if (
-            old.step === 'Uploading' ||
-            old.step === 'Paused' ||
-            (old.step === 'Succeeded' && !old.result)
+            restored.step === 'Uploading' ||
+            restored.step === 'Paused' ||
+            (restored.step === 'Succeeded' && !restored.result)
           ) {
             restored = {
               ...restored,
-              step: old.jobId
+              step: restored.jobId
                 ? 'Analyzing'
-                : old.consentAccepted
+                : restored.consentAccepted
                   ? 'Ready'
                   : 'Editing',
             };
           }
-          if (!old.imageUri && !old.jobId) restored.step = 'Editing';
+          if (!restored.imageUri && !restored.jobId && restored.step !== 'Succeeded')
+            restored.step = 'Editing';
           if (restored.step === 'Ready' && !restored.consentAccepted)
             restored.step = 'ConsentPending';
           setDraft(restored);
-          track('draft_restored', { step: restored.step, image_missing: restored.imageMissing });
+          track('draft_restored', {
+            step: restored.step,
+            image_missing: restored.imageMissing,
+          });
         }
       } catch {
         if (active) tell('Không đọc được bản nháp. Hãy chọn lại ảnh.');
@@ -174,14 +194,12 @@ function App() {
       try {
         const data = await AsyncStorage.getItem(storage);
         if (active && data) {
-          const list = JSON.parse(data);
-          if (!Array.isArray(list)) throw Error();
-          setSaved(list);
+          setSaved(readSavedPlans(data));
         }
       } catch {
         if (active) saveError(true);
       }
-      if (active) load(true);
+      if (active) setLoaded(true);
     }
     void init();
     return () => {
@@ -194,26 +212,29 @@ function App() {
   const finish = (res: JobStatusResponse) => {
     setDraft((old) => {
       if (old.jobId !== res.jobId || old.step !== 'Analyzing') return old;
-      const event = res.status === 'succeeded'
-        ? { type: 'ANALYSIS_SUCCEEDED' as const }
-        : res.status === 'rejected'
-          ? { type: 'ANALYSIS_REJECTED' as const, reason: res.rejection?.code }
-          : { type: 'ANALYSIS_FAILED' as const, errorMessage: res.error?.code };
+      const event =
+        res.status === 'succeeded'
+          ? { type: 'ANALYSIS_SUCCEEDED' as const }
+          : res.status === 'rejected'
+            ? {
+                type: 'ANALYSIS_REJECTED' as const,
+                reason: res.rejection?.code,
+              }
+            : {
+                type: 'ANALYSIS_FAILED' as const,
+                errorMessage: res.error?.code,
+              };
       const transition = transitionDraft(old, event);
       telemetry.onTransition(old, event, transition);
       const next = transition.draft;
+      if (res.status === 'succeeded' && res.result)
+        return { ...next, ...advancePhase(old, res.result) };
       return {
         ...next,
-        result:
-          res.status === 'succeeded' ? (res.result as Result) : old.result,
-        choices: res.status === 'succeeded' ? {} : old.choices,
-        failure:
-          res.status === 'succeeded'
-            ? undefined
-            : (res.error ?? {
-                message: res.rejection?.message ?? 'Không phân tích được ảnh.',
-                retryable: false,
-              }),
+        failure: res.error ?? {
+          message: res.rejection?.message ?? 'Không phân tích được ảnh.',
+          retryable: false,
+        },
       };
     });
     scroll.current?.scrollTo({ y: 0 });
@@ -234,9 +255,7 @@ function App() {
       setLastJob(
         r.status === 'running' || r.status === 'queued' ? r : undefined,
       ),
-    onSucceeded: finish,
-    onFailed: finish,
-    onRejected: finish,
+    onFinished: finish,
     onJobLost: lost,
   });
   useEffect(() => {
@@ -249,7 +268,15 @@ function App() {
     }
   }, [poller.isForeground, running, d.step]);
   useEffect(() => {
-    if (loaded && screen === 'room' && d.step === 'Succeeded' && d.result && !choosing && d.jobId && resultSeen.current !== d.jobId) {
+    if (
+      loaded &&
+      screen === 'room' &&
+      d.step === 'Succeeded' &&
+      d.result &&
+      !choosing &&
+      d.jobId &&
+      resultSeen.current !== d.jobId
+    ) {
       resultSeen.current = d.jobId;
       telemetry.onResultViewed();
     }
@@ -284,20 +311,34 @@ function App() {
         )({ mediaTypes: ['images'], quality: 0.9 });
         if (selected.canceled) return;
         const photo = await preparePhoto(selected.assets[0]);
-        const next = transitionDraft(fresh ? empty(d.deviceId) : d, {
-          type: 'IMAGE_SET',
-          imageUri: photo.uri,
-        }).draft;
+        const next = transitionDraft(
+          fresh ? createEmptyDraft(undefined, d.deviceId) : d,
+          {
+            type: 'IMAGE_SET',
+            imageUri: photo.uri,
+          },
+        ).draft;
         const value = {
           ...next,
+          phase: 'observe' as const,
           ratio: photo.ratio,
           result: undefined,
           failure: undefined,
           choices: {},
-          excluded: [],
-          keepReplaceAdd: {},
+          objectActions: {},
         };
-        await saveDraftJson(value);
+        try {
+          await saveDraftJson(value);
+        } catch {
+          if (
+            photo.uri !== d.imageUri &&
+            !savedError &&
+            !saved.some((v) => v.image === photo.uri)
+          )
+            await discardUnusedImage(photo.uri);
+          tell('Không lưu được ảnh. Hãy kiểm tra dung lượng trên thiết bị.');
+          return;
+        }
         setDraft(value);
         track('photo_selected', { step: d.step });
         choose(false);
@@ -306,6 +347,7 @@ function App() {
         if (
           !savedError &&
           d.imageUri &&
+          d.imageUri !== photo.uri &&
           !saved.some((v) => v.image === d.imageUri)
         )
           void discardUnusedImage(d.imageUri);
@@ -314,10 +356,14 @@ function App() {
       }
     });
   }
-  function edit(values: Partial<RoomDraft>) {
+  function edit(values: Partial<RoomDraft>, preserve = false) {
     setDraft((old) => ({
       ...old,
       ...values,
+      ...(!preserve && old.phase === 'plan' ? {
+        phase: 'needs' as const,
+        result: { detectedObjects: old.result?.detectedObjects ?? [] },
+      } : {}),
       step: old.consentAccepted ? 'Ready' : 'ConsentPending',
       jobId: null,
       idempotencyKey: null,
@@ -328,7 +374,11 @@ function App() {
   function submit() {
     scroll.current?.scrollTo({ y: 0 });
     if (!API_BASE_URL) {
-      tell('Chưa cấu hình EXPO_PUBLIC_API_BASE_URL trong mobile/.env.');
+      tell(
+        __DEV__
+          ? 'Cấu hình EXPO_PUBLIC_API_BASE_URL trong mobile/.env.'
+          : 'Ứng dụng chưa được cấu hình máy chủ. Hãy liên hệ nhóm NestDecor.',
+      );
       return;
     }
     setLastJob(undefined);
@@ -336,13 +386,22 @@ function App() {
       if (d.step === 'Failed' && d.jobId) {
         try {
           await retryAnalysisJob(d.jobId, d.deviceId);
-          const next: RoomDraft = { ...d, step: 'Analyzing', failure: undefined };
-          telemetry.onTransition(d, { type: 'RETRY_UPLOAD' }, { accepted: true, draft: next });
+          const next: RoomDraft = {
+            ...d,
+            step: 'Analyzing',
+            failure: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+          telemetry.onTransition(
+            d,
+            { type: 'RETRY_UPLOAD' },
+            { accepted: true, draft: next },
+          );
           setDraft(next);
         } catch (e) {
           if (e instanceof ApiRequestError && e.status === 404) lost();
           else if (e instanceof ApiRequestError && e.status === 409) {
-            edit({});
+            edit({}, true);
             tell('Hết hạn thử lại. Hãy gửi yêu cầu mới.');
           } else throw e;
         }
@@ -394,7 +453,11 @@ function App() {
       go('room');
       return;
     }
-    if (!resume) setDraft({ ...empty(d.deviceId), style: style ?? d.style });
+    if (!resume)
+      setDraft({
+        ...createEmptyDraft(undefined, d.deviceId),
+        style: style ?? d.style,
+      });
     else if (style && d.imageUri) edit({ style });
     go('room');
   }
@@ -424,14 +487,10 @@ function App() {
               <Pressable
                 style={{ flex: 1 }}
                 onPress={
-                  monitoringDebug
-                    ? () => setMonitorPanel(v => !v)
-                    : undefined
+                  monitoringDebug ? () => setMonitorPanel((v) => !v) : undefined
                 }
               >
-                <Text style={[s.title, { fontSize: 22 }]}>
-                  NestDecor
-                </Text>
+                <Text style={[s.title, { fontSize: 22 }]}>NestDecor</Text>
               </Pressable>
               <Pressable
                 accessibilityLabel="Đã lưu"
@@ -490,145 +549,26 @@ function App() {
               {notice}
             </Text>
           )}
-          {screen === 'home' ? (
-            <>
-              <View style={{ gap: 4 }}>
-                <Text style={s.h}>Làm mới không gian</Text>
-                <Text style={s.body}>
-                  Từ một bức ảnh đến danh sách đồ vừa túi tiền.
-                </Text>
-              </View>
-              <ImageBackground
-                source={hero}
-                imageStyle={{ borderRadius: 24, width: '100%', height: '100%' }}
-                style={{
-                  width: '100%',
-                  height: 224,
-                  justifyContent: 'space-between',
-                  padding: 16,
-                }}
-              >
-                <View
-                  style={[
-                    s.row,
-                    {
-                      alignSelf: 'flex-start',
-                      paddingVertical: 7,
-                      paddingHorizontal: 12,
-                      borderRadius: 20,
-                      backgroundColor: paper,
-                    },
-                  ]}
-                >
-                  <Feather name="sun" size={15} color={green} />
-                  <Text style={s.small}>GỢI Ý TỪ GEMINI</Text>
-                </View>
-                <Button
-                  icon={running ? 'activity' : 'camera'}
-                  text={
-                    running
-                      ? 'Xem tiến trình'
-                      : resume
-                        ? 'Tiếp tục phòng'
-                        : 'Chụp hoặc chọn ảnh phòng'
-                  }
-                  onPress={() => start()}
-                />
-              </ImageBackground>
-              {resume && (
-                <View style={[s.card, s.row]}>
-                  {d.imageUri && (
-                    <Image source={{ uri: d.imageUri }} style={s.photo} />
-                  )}
-                  <View style={{ flex: 1 }}>
-                    <Text style={s.label}>
-                      {running
-                        ? d.step === 'Uploading'
-                          ? 'Đang gửi ảnh'
-                          : statusText(job)
-                        : d.imageMissing
-                          ? 'Cần chọn lại ảnh'
-                          : d.step === 'Succeeded'
-                            ? 'Kế hoạch gần nhất'
-                            : 'Bản nháp của bạn'}
-                    </Text>
-                    <Text style={s.body}>
-                      {running && job?.progress
-                        ? 'Đã chọn ' +
-                          job.progress.chosen.length +
-                          ' món · Còn ' +
-                          money(job.progress.remainingVnd)
-                        : money(d.budget ?? 0)}
-                    </Text>
-                  </View>
-                  {!running && (
-                    <Link
-                      text="Tạo mới"
-                      onPress={() => {
-                        go('room');
-                        setFresh(true);
-                        choose(true);
-                      }}
-                    />
-                  )}
-                </View>
-              )}
-              <Text style={s.title}>Tìm phong cách của bạn</Text>
-              <Styles value={d.style} onPick={(style) => start(style)} />
-              <View style={[s.row, { justifyContent: 'space-between' }]}>
-                <Text style={s.title}>Phòng đã lưu</Text>
-                <Link text="Xem tất cả" onPress={() => go('saved')} />
-              </View>
-            </>
-          ) : screen === 'saved' && !opened ? (
-            <>
-              <Text style={s.h}>Phòng đã lưu</Text>
-              <Text style={s.body}>Các phương án trên thiết bị này.</Text>
-            </>
-          ) : null}
-          {browse ? (
-            <>
-              {savedError ? (
-                <Text style={s.body}>
-                  Không đọc được dữ liệu trên thiết bị.
-                </Text>
-              ) : !saved.length ? (
-                <View style={[s.card, s.row]}>
-                  <Feather name="bookmark" size={24} color={green} />
-                  <Text style={[s.body, { flex: 1 }]}>
-                    Chưa lưu phương án nào. Nhấn Lưu sau khi chọn được món ưng
-                    ý.
-                  </Text>
-                </View>
-              ) : (
-                saved
-                  .slice(0, screen === 'home' ? 1 : saved.length)
-                  .map((entry) => (
-                    <Pressable
-                      accessibilityRole="button"
-                      key={entry.id}
-                      style={[s.row, s.card]}
-                      onPress={() => {
-                        go('saved');
-                        open(entry);
-                      }}
-                    >
-                      <Image source={{ uri: entry.image }} style={s.photo} />
-                      <View style={{ flex: 1 }}>
-                        <Text style={s.title}>
-                          {money(
-                            cost(entry.result.plan?.items ?? [], entry.choices),
-                          )}
-                        </Text>
-                        <Text style={s.body}>
-                          {new Date(entry.date).toLocaleDateString('vi-VN')}
-                        </Text>
-                      </View>
-                      <Feather name="chevron-right" color={green} size={22} />
-                    </Pressable>
-                  ))
-              )}
-            </>
+          {screen !== 'room' && !opened ? (
+            <Browse
+              screen={screen}
+              d={d}
+              running={running}
+              resume={resume}
+              job={job}
+              saved={saved}
+              savedError={savedError}
+              start={start}
+              newRoom={() => {
+                go('room');
+                setFresh(true);
+                choose(true);
+              }}
+              showSaved={(entry) => {
+                go('saved');
+                open(entry ?? null);
+              }}
+            />
           ) : opened ? (
             <>
               <Plan
@@ -649,6 +589,7 @@ function App() {
             <>
               <Progress
                 job={job}
+                phase={d.phase}
                 image={current.image}
                 budget={d.budget ?? 0}
                 uploading={d.step === 'Uploading'}
@@ -661,7 +602,7 @@ function App() {
                 }
               />
               {poller.attempt >= 3 && (
-                <Button soft text="Dừng theo dõi" onPress={() => edit({})} />
+                <Button soft text="Dừng theo dõi" onPress={() => edit({}, true)} />
               )}
             </>
           ) : choosing || (!d.imageUri && d.step !== 'Succeeded') ? (
@@ -768,55 +709,10 @@ function App() {
           )}
         </ScrollView>
         {browse && (
-          <View
-            style={[
-              s.row,
-              {
-                borderTopWidth: 1,
-                borderColor: '#E5EAE4',
-                backgroundColor: 'white',
-                padding: 8,
-              },
-            ]}
-          >
-            {(['home', 'room', 'saved'] as const).map((tab, i) => (
-              <Pressable
-                key={tab}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: screen === tab }}
-                style={{
-                  flex: 1,
-                  alignItems: 'center',
-                  paddingVertical: 7,
-                  gap: 4,
-                  borderRadius: 16,
-                  backgroundColor: tab === screen ? mint : 'white',
-                }}
-                onPress={() => (tab === 'room' ? start() : go(tab))}
-              >
-                <Feather
-                  name={
-                    tab === 'home'
-                      ? 'home'
-                      : tab === 'room'
-                        ? 'camera'
-                        : 'bookmark'
-                  }
-                  size={20}
-                  color={screen === tab ? green : muted}
-                />
-                <Text
-                  style={{
-                    color: screen === tab ? green : muted,
-                    fontWeight: '600',
-                    fontSize: 12,
-                  }}
-                >
-                  {['Trang chủ', 'Thiết kế', 'Đã lưu'][i]}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+          <Tabs
+            screen={screen}
+            navigate={(tab) => (tab === 'room' ? start() : go(tab))}
+          />
         )}
       </KeyboardAvoidingView>
     </SafeAreaView>

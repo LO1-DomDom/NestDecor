@@ -4,33 +4,36 @@ import sharp from 'sharp';
 import appModule from '../src/app.js';
 import { randomUUID } from 'node:crypto';
 import { selectInOrder } from '../src/ai/iterative.js';
+import { observationScope } from '../src/ai/observation.js';
 const { createApp } = appModule;
 
 function queriesFor(state) {
   const suffix = state.previousQueries.length ? ' mới' : '';
   return {
-    basic: state.current.category + ' đơn giản' + suffix,
-    balanced: state.current.category + ' hài hòa' + suffix,
-    premium: state.current.category + ' cao cấp' + suffix,
+    basic: state.current.id + ' đơn giản' + suffix,
+    balanced: state.current.id + ' hài hòa' + suffix,
+    premium: state.current.id + ' cao cấp' + suffix,
     reserve: state.reserveNeeds.map((n) => ({ id: n.id, minVnd: 10000 })),
   };
 }
 function fixture(steps, opts = {}) {
   const needs = ['chair', 'lamp', 'table', 'rug', 'shelf', 'plant'].map(
-    (category) => ({
-      id: category,
-      category,
+    (id) => ({
+      id,
+      label: id,
       priority: 'optional',
-      searchQuery: 'tìm ' + category,
+      searchQuery: 'tìm ' + id,
     }),
   );
   const prefs = { budgetVnd: 1000000, maxItems: 6, minItems: 4, ...opts };
   delete prefs.mockHint;
+  delete prefs.generate;
+  delete prefs.timeoutQuery;
   const input = {
     prefs,
-    analysis: { needs, design: 'gỗ', roomSummary: 'test' },
+    analysis: { needs, design: 'gỗ' },
     room: { photoBase64: 'ROOM' },
-    observation: {},
+    observation: { detectedObjects: [] },
   };
   const events = [],
     calls = [],
@@ -44,12 +47,13 @@ function fixture(steps, opts = {}) {
     },
     async search(n) {
       queries.push(n.searchQuery);
+      if (opts.timeoutQuery === n.searchQuery) throw Object.assign(Error("timeout"), { name: "TimeoutError" });
       if (steps[Math.floor((queries.length - 1) / 3)] === 'offline')
         throw Object.assign(Error('offline'), { code: 'PROVIDER_ERROR' });
       return [100000, 600000, 1100000].map((priceVnd, i) => ({
         id: n.id + i,
         needId: n.id,
-        category: n.category,
+        needLabel: n.label,
         priceVnd,
         title: n.id + i,
         productUrl: n.id + i,
@@ -71,7 +75,7 @@ function fixture(steps, opts = {}) {
           },
         };
       }
-      if (schema.properties.basic) return { data: queriesFor(state) };
+      if (schema.properties.basic) return { data: opts.generate ? opts.generate(state) : queriesFor(state) };
       const step = steps[Math.floor((queries.length - 1) / 3)] ?? null;
       return {
         data: {
@@ -83,7 +87,7 @@ function fixture(steps, opts = {}) {
             { id: 'C2', saleUnit: 'SINGLE' },
             { id: 'C99', saleUnit: 'SINGLE' },
           ],
-          nextQuery: 'gỗ sáng ' + queries.length,
+
         },
       };
     },
@@ -133,7 +137,7 @@ test('Retry succeeds for same group without counting a miss', async () => {
   assert.equal(new Set(f.queries).size, 6);
   assert.ok(f.queries.every((q) => q.startsWith('chair')));
   assert.ok(f.progress.some((p) => p.round === 1 && p.attempt === 2));
-  assert.equal(plan.items[0].category, 'chair');
+  assert.equal(plan.items[0].needId, 'chair');
   assert.equal(f.events.find((x) => x.e === 'iter.decision').misses, 0);
 });
 test('Exact cap keeps a costlier alternative out of the basket but visible for comparison', async () => {
@@ -187,16 +191,13 @@ test('Priority first, max count stops, missing positioning preserves the locked 
   const f = fixture(['C1'], { maxItems: 1, minItems: 1, positionError: true });
   f.input.analysis.needs[2].priority = 'required';
   const { plan } = await f.run();
-  assert.equal(plan.items[0].category, 'table');
+  assert.equal(plan.items[0].needId, 'table');
   assert.equal(plan.items[0].placement.status, 'uncertain');
   assert.equal(f.queries.length, 3);
 });
 test('Default live HTTP selects in order and only then calculates markers', async (t) => {
   process.env.GEMINI_API_KEY = 'test-only';
   process.env.SERPAPI_API_KEY = 'test-only';
-  delete process.env.NESTDECOR_PIPELINE;
-  process.env.NESTDECOR_REFINE_ANCHORS = '1';
-  process.env.NESTDECOR_BUDGET_SEARCH = '1';
   const { app } = createApp({
     validateResponses: true,
     rateLimit: false,
@@ -246,29 +247,33 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
       parts = body.contents[0].parts;
     assert.ok(parts[1].inlineData.data);
     let data;
+    if (schema.observation) {
+      assert.ok(parts[0].text.includes(observationScope));
+      assert.equal(schema.observation.properties.detectedObjects.description, observationScope);
+    }
     if (schema.needs) {
       assert.equal(schema.needs.items.properties.anchorX, undefined);
-      steps.push('analyze');
+      assert.equal(schema.needs.items.properties.category, undefined);
+      if (schema.observation) {
+        assert.deepEqual(Object.keys(schema.observation.properties), ['detectedObjects']);
+        assert.deepEqual(Object.keys(schema.observation.properties.detectedObjects.items.properties), ['label']);
+      }
+      steps.push(schema.observation ? 'analyze' : 'needs');
       data = {
         verdict: 'OK',
         design: 'gỗ',
-        roomSummary: 'phòng',
-        observation: {
-          style: 'minimalism',
-          palette: ['#ffffff'],
-          lightLevel: 'normal',
-          detectedObjects: [],
-          quality: { brightness: 0.7, sharpness: 0.8 },
-        },
-        needs: ['chair', 'lamp', 'rug'].map((category) => ({
-          id: category,
-          category,
+        observation: { detectedObjects: [] },
+        needs: ['chair', 'lamp', 'sofa'].map((id, i) => ({
+          id,
+          label: ['Ghế', 'Đèn', 'Sofa'][i],
           priority: 'optional',
           action: 'add',
-          reason: 'đọc sách',
-          searchQuery: category + ' trong nhà',
+          searchQuery: id + ' trong nhà',
         })),
       };
+    } else if (schema.observation) {
+      steps.push('observe');
+      data = { verdict: 'OK', observation: { detectedObjects: [{ label: 'Bàn cạnh cửa sổ' }] } };
     } else if (schema.basic) {
       const state = JSON.parse(parts[0].text.split('\n').at(-1));
       if (state.chosen.length === 1) await hold;
@@ -276,7 +281,7 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
     } else if (schema.selectedId) {
       assert.equal(
         parts.filter((p) => p.inlineData).length,
-        steps.length === 4 ? 4 : 5,
+        steps.filter(v => v === 'pick').length === 0 ? 4 : 5,
       );
       steps.push('pick');
       data = {
@@ -284,7 +289,7 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
         saleUnit: 'SINGLE',
         alternatives: [{ id: 'C2', saleUnit: 'SINGLE', fit: 'Phù hợp.' }],
         reason: 'Phù hợp',
-        nextQuery: 'đèn đứng gỗ sáng',
+
       };
     } else {
       steps.push('place');
@@ -314,7 +319,8 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
       keepItems: 'bed',
       ...extra,
     }))
-      body.append(k, v);
+      if (extra.phase !== 'observe' || ['consentAcceptedAt', 'phase'].includes(k))
+        body.append(k, v);
     const r = await request(base, {
       method: 'POST',
       body,
@@ -352,13 +358,14 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
     assert.equal(snapshot.status, 'running', JSON.stringify(snapshot));
     assert.ok(snapshot.elapsedMs >= 0);
     assert.equal(snapshot.progress.phase, 'planning');
-    assert.equal(snapshot.progress.groups[1], 'lamp');
+    assert.deepEqual(snapshot.progress.needs[1], { id: 'lamp', label: 'Đèn' });
+    assert.deepEqual(snapshot.progress.needs[2], { id: 'sofa', label: 'Sofa' });
     assert.equal(snapshot.progress.remainingVnd, 380000);
     assert.equal(snapshot.progress.chosen.length, 1);
     assert.deepEqual(Object.keys(snapshot.progress.chosen[0]).sort(), [
-      'category',
       'id',
       'imageUrl',
+      'needId',
       'priceVnd',
       'title',
     ]);
@@ -388,6 +395,29 @@ test('Default live HTTP selects in order and only then calculates markers', asyn
   assert.equal(job.result.plan.totalVnd, 240000);
   assert.equal(job.result.plan.items[0].alternatives[0].fit, 'Phù hợp.');
   assert.equal(job.result.plan.items[0].placement.anchorX, 0.2);
+
+  steps.length = 0;
+  const scan = await poll(await upload({ phase: 'observe' }));
+  assert.equal(scan.status, 'succeeded', JSON.stringify(scan));
+  assert.deepEqual(steps, ['observe']);
+  assert.deepEqual(scan.result.detectedObjects, [{ id: 'o1', label: 'Bàn cạnh cửa sổ' }]);
+  assert.equal(scan.result.needs, undefined);
+  const context = { detectedObjects: [{ id: 'o1', label: 'Bàn đã sửa' }] };
+  const prefs = { minItems: '2', maxItems: '2' };
+  const needs = await poll(await upload({ ...prefs, phase: 'needs', context: JSON.stringify(context) }));
+  assert.equal(needs.status, 'succeeded', JSON.stringify(needs));
+  assert.deepEqual(steps, ['observe', 'needs']);
+  assert.equal(needs.result.plan, undefined);
+  assert.deepEqual(needs.result.detectedObjects, context.detectedObjects);
+  const invalid = await poll(await upload({ ...prefs, phase: 'plan', context: JSON.stringify(context) }));
+  assert.equal(invalid.error.code, 'INVALID_PREFERENCES');
+  assert.deepEqual(steps, ['observe', 'needs']);
+  steps.length = 0;
+  const plan = await poll(await upload({ ...prefs, phase: 'plan', context: JSON.stringify(needs.result) }));
+  assert.equal(plan.status, 'succeeded', JSON.stringify(plan));
+  assert.equal(plan.result.plan.totalVnd, 240000);
+  assert.equal(steps.includes('analyze') || steps.includes('needs') || steps.includes('observe'), false);
+  assert.deepEqual(plan.result.detectedObjects, context.detectedObjects);
 });
 
 test('Gemini can choose rank 40 over 39 cheaper items, with images and room context', async () => {
@@ -396,17 +426,16 @@ test('Gemini can choose rank 40 over 39 cheaper items, with images and room cont
       needs: [
         {
           id: 'a',
-          category: 'chair',
+          label: 'Ghế đọc sách',
           priority: 'required',
           searchQuery: 'ghế đọc sách',
         },
       ],
-      roomSummary: 'Phòng có cửa sổ',
       design: 'Gỗ sáng',
     },
     prefs: { budgetVnd: 2000000, minItems: 1, maxItems: 1, prompt: 'Đọc sách' },
     room: { photoBase64: 'room' },
-    observation: { palette: ['#ffffff'] },
+    observation: { detectedObjects: [] },
   };
   const providers = {
     search: async (_, pass, limit) =>
@@ -418,7 +447,7 @@ test('Gemini can choose rank 40 over 39 cheaper items, with images and room cont
       ).map((i) => ({
         id: 'row' + i,
         needId: 'a',
-        category: 'chair',
+        needLabel: 'Ghế đọc sách',
         title: 'ghế ' + i,
         priceVnd: i === 39 ? 1550000 : 50000,
         productUrl: 'https://shop.example/' + i,
@@ -434,6 +463,8 @@ test('Gemini can choose rank 40 over 39 cheaper items, with images and room cont
       if (schema.properties.placements) return { data: { placements: [] } };
       assert.equal(state.preferences.prompt, 'Đọc sách');
       assert.equal(state.design, 'Gỗ sáng');
+      assert.equal(state.room, undefined);
+      assert.equal(parts[1].inlineData.data, 'room');
       assert.equal(state.candidates.length, 40);
       assert.equal(parts.at(-1).inlineData.data, 'ghế 39');
       return {
@@ -442,7 +473,7 @@ test('Gemini can choose rank 40 over 39 cheaper items, with images and room cont
           saleUnit: 'SINGLE',
           reason: 'Phù hợp',
           alternatives: [{ id: 'C1', saleUnit: 'MULTI' }],
-          nextQuery: '',
+
         },
       };
     },
@@ -477,4 +508,52 @@ test('A Vietnamese placement instruction survives unchanged', async () => {
     plan.items[0].placement.placementHint,
     'Đặt trên sàn cạnh cửa sổ.',
   );
+});
+
+test('Two distinct needs of the same kind can both be selected and placed', async () => {
+  const f = fixture(['C1', 'C1'], { minItems: 2, maxItems: 2 });
+  f.input.analysis.needs = [
+    { id: 'reading', label: 'Ghế đọc sách', priority: 'optional', searchQuery: 'ghế đọc sách' },
+    { id: 'working', label: 'Ghế làm việc', priority: 'optional', searchQuery: 'ghế làm việc' },
+  ];
+  const { plan } = await f.run();
+  assert.deepEqual(plan.items.map(p => [p.needId, p.needLabel]), [
+    ['reading', 'Ghế đọc sách'], ['working', 'Ghế làm việc']
+  ]);
+  assert.equal(plan.totalVnd, 200000);
+  assert.equal(f.calls.at(-1).state.chosen.length, 2);
+  assert.equal(plan.items[0].alternatives[0].needId, 'reading');
+});
+
+test('Invalid or repeated queries do not produce invented fallback keywords', async () => {
+  const f = fixture(['C1'], {
+    minItems: 1, maxItems: 1,
+    generate: state => ({ ...queriesFor(state), basic: 'sofa', balanced: 'sofa', premium: 'https://example.com' }),
+  });
+  const { plan } = await f.run();
+  assert.deepEqual(f.queries, ['sofa']);
+  assert.equal(plan.items.length, 1);
+});
+
+test('A search timeout is counted as completed without discarding successful tiers', async () => {
+  const f = fixture(['C1'], { minItems: 1, maxItems: 1, timeoutQuery: 'chair đơn giản' });
+  const { plan } = await f.run();
+  assert.equal(plan.items.length, 1);
+  assert.equal(f.events.filter(x => x.e === 'iter.searchTimeout').length, 1);
+  assert.equal(f.progress.filter(p => p.phase === 'searching').at(-1).finished, 3);
+});
+
+test('An invalid budget reserve is retried, never silently treated as zero', async () => {
+  const f = fixture(['C1', 'C1'], {
+    minItems: 2, maxItems: 2,
+    generate: state => {
+      const response = queriesFor(state);
+      if (state.current.id === 'chair') response.reserve = [];
+      return response;
+    },
+  });
+  const { plan } = await f.run();
+  assert.ok(f.events.filter(x => x.e === 'iter.invalidReserve').length === 2);
+  assert.ok(f.queries.every(q => !q.startsWith('chair')));
+  assert.equal(plan.items[0].needId, 'lamp');
 });

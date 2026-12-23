@@ -187,7 +187,7 @@ export function summarizeEvents(
         resultViewed: reached.result_viewed.size,
     };
 
-    const steps: Array<[string, number]> = [
+    const steps: [string, number][] = [
         ['photo_selected', f.photoSelected],
         ['consent_accepted', f.consentAccepted],
         ['analyze_tapped', f.analyzeTapped],

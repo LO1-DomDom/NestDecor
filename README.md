@@ -1,70 +1,111 @@
-# NestDecor API
+# NestDecor
 
-Backend for **NestDecor** (group *Domdom*, CO3043 Mobile Application Development). Node.js + Express, documented and testable through **Swagger UI**.
+AI-assisted interior design and budget-aware shopping recommendations.
 
-Three API collections:
+NestDecor converts a room photograph and the user's design preferences into a prioritized shopping plan, with product links, alternatives and suggested placement on the original image. The project was developed by team L01-DomDom for CO3043 – Mobile Application Development.
 
-| Collection | Base path | What it does |
-| --- | --- | --- |
-| **Catalog** | `/api/catalog` | Curated furniture catalog: list/filter/search, detail, categories, styles, seller-link click tracking, admin CRUD (API key). |
-| **Rooms** | `/api/rooms` | Room plan (size + budget), analysis result (style, light, palette), matched recommendations, saved shortlist with budget totals. |
-| **Analysis jobs** | `/api/analysis-jobs` | Asynchronous AI room analysis: upload photo + requirements with an `Idempotency-Key`, poll the `jobId`, retry failures. The contract between the app's state machine and the server. See `docs/API_STATE_CONTRACT.md`. |
+## Features
 
-Swagger UI is served at **`/docs`**, the raw OpenAPI 3 document at **`/openapi.json`**, and a liveness check at `/health`.
+- Capture or import a room photo, choose a design style, budget and desired item count, and describe additional requirements.
+- Review and correct detected objects, specify keep/replace/remove, and confirm shopping needs before searching.
+- Recommend products from online shopping results, with progress updates during analysis and search.
+- Preview suggested placements, compare alternatives, adjust the shopping list and save plans locally.
+- Resume an interrupted analysis when the server-side job is still available.
 
-## Run locally
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Expo / React Native] -->|Photo, consent, preferences| A[Express API]
+    A --> J[Analysis job]
+    J --> P[Iterative planning]
+    P --> G[Gemini]
+    P --> S[SerpAPI / Google Shopping]
+    A -->|Progress and results| U
+    U --> L[Local drafts and saved plans]
+```
+
+The mobile flow first uses Gemini to recognize existing objects. The user corrects the list and chooses keep, replace or remove, then sets preferences. Gemini generates ordered shopping needs for confirmation; only after approval does product search begin. The backend reserves part of the remaining budget for pending needs, searches products in price tiers, validates candidates and selects suitable products iteratively. Gemini then suggests placement points on the original photo. A plan may be partial when the requested item count or required needs cannot be satisfied; the response includes warnings. The app displays alternatives and recalculates the total when the user changes selections.
+
+## Quick start
+
+Prerequisites: Node.js 22 or newer and npm. Run the backend commands from the repository root.
+
+### 1. Start the API
 
 ```bash
-npm install
-npm start          # http://localhost:3000/docs
-npm test           # 27 catalog/rooms checks + 14 analysis-job contract checks, responses validated against openapi.yaml
-npm run test:jobs  # only the analysis-job contract tests (fake clock, no waiting)
+npm ci
+npm start
 ```
 
-## Deploy (public Swagger link)
+Without provider configuration, the server uses mock analysis. This is suitable for testing job handling and basic UI states, not real product recommendations.
 
-### Option A: Render (free, no card)
-1. Push this folder to a GitHub repository.
-2. Render dashboard, **New**, **Blueprint**, select the repository. `render.yaml` configures everything.
-   (Or **New**, **Web Service**: build command `npm ci`, start command `npm start`, health check path `/health`.)
-3. When the deploy finishes, the submission link is `https://<your-service>.onrender.com/docs`.
+For live analysis, stop the server, copy `.env.example` to `.env`, set valid Gemini and SerpAPI keys, and start again:
 
-Free instances sleep after ~15 minutes idle, and the first request after that takes about 30 to 60 seconds. Open the link once before presenting or submitting.
-
-### Option B: any Docker host (Railway, Fly.io, Koyeb, Cloud Run)
-The included `Dockerfile` listens on `$PORT` (default 3000). Point the platform at the repository and deploy.
-
-## Configuration
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `PORT` | `3000` | HTTP port (set by the platform). |
-| `ADMIN_API_KEY` | `nestdecor-demo-key` | Value required in the `x-api-key` header for catalog write operations. |
-| `ENABLE_DEBUG_SCENARIOS` | `true` | When not `false`, the `X-Debug-Scenario` header can force failures (timeout, 429, 504, rejected photo...). Set to `false` for the public release if you do not want testers to trigger them. |
-| `MOCK_AI_DELAY_MS` | `4000` | How long the mock analysis takes. |
-| `MAX_JOBS_PER_10_MIN` | `10` | Analyses a device may start in 10 minutes (`429 TOO_MANY_JOBS`). |
-
-## Notes
-- **Data is in memory** and resets on restart. The catalog is seeded from `data/products.json` (31 *illustrative* items; seller links are marketplace search pages). Replace them with the team's verified items (backlog T7) by editing `data/build-seed.js` and running `node data/build-seed.js`.
-- **Photos and privacy.** `POST /api/analysis-jobs` receives the photo only after the user accepted cloud processing (`consentAcceptedAt` is required). The photo is kept in memory only while the job exists (24 h at most) and is never written to disk. The older `PUT /api/rooms/{roomId}/analysis` endpoint (result computed elsewhere) is kept for compatibility.
-- **The AI provider is a mock.** `src/jobs.js` returns a deterministic analysis derived from the photo hash. Replace `buildResult`/`plan` with the Gemini call; keep the outcome shape (`succeeded` with a result, `rejected` with a code, `failed` with `retryable`) and the contract does not change.
-- **Cold start.** Render free instances sleep after ~15 minutes. Poll `GET /health` early and compare `bootId`; jobs do not survive a restart (see the contract).
-- Rooms are scoped to an anonymous device through the optional `X-Device-Id` header (the app has no accounts).
-- Requests are rate limited to 120 per minute per IP.
-
-## Typical flow
-
-```text
-POST /api/rooms                              { lengthM: 4, widthM: 3, budgetVnd: 3000000 }
-PUT  /api/rooms/{roomId}/analysis            { style: "minimalism", lightLevel: "bright", palette: [...], source: "on-device" }
-GET  /api/rooms/{roomId}/recommendations     -> items that fit the room and the remaining budget
-POST /api/rooms/{roomId}/saved-items         { productId: "p001" }
-POST /api/catalog/products/p001/click        -> seller URL, counts the link open (assumption A6)
+```bash
+npm run start:env
 ```
 
-## Plugging in Gemini
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | HTTP port (default 3000). |
+| `PROVIDER_MODE` | `live` uses external providers; `mock` uses simulated analysis. |
+| `GEMINI_MODEL` | Gemini model ID. Use a model available to the configured key. |
+| `GEMINI_API_KEY`, `SERPAPI_API_KEY` | Server-side credentials required in live mode. |
+| `MAX_JOBS_PER_10_MIN` | Maximum starts per device per ten minutes (default 10); live retries count too. |
+| `ENABLE_DEBUG_SCENARIOS` | Enables simulated failures in mock mode unless set to `false`. |
+| `NESTDECOR_LOG` | Set to `1` to enable AI trace files, or `0` to disable them. Tracing defaults to enabled outside production and tests. |
 
-1. Keep the keys in environment variables (`GEMINI_API_KEY`), never in the repository.
-2. In `src/jobs.js`, replace the synchronous `plan()`/`buildResult()` pair with a function that starts the Gemini request when the job is created and stores `status`, `result`, `rejection` or `error` on the job when it settles. Map provider errors like this: HTTP 429 -> `AI_RATE_LIMITED`, request timeout (use 45 s) -> `AI_TIMEOUT`, response that fails schema validation -> `AI_INVALID_OUTPUT`, other 5xx -> `UPSTREAM_ERROR` (all `retryable: true`); "not a room / too dark / too blurry" decided by the model or by a pre-check -> `rejected`.
-3. Set `source: gemini` in the result and `ENABLE_DEBUG_SCENARIOS=false` on the release build if you do not want testers to force failures.
-4. Run `npm test`: the contract tests keep passing if the outcome shapes are unchanged.
+### 2. Start the client
+
+In a second terminal:
+
+```bash
+cd mobile
+npm ci
+npm run web
+```
+
+For a phone, set `EXPO_PUBLIC_API_BASE_URL` in `mobile/.env` to a reachable LAN or deployed server URL and run `npm start`. See the [mobile guide](mobile/README.md).
+
+### 3. Run automated checks
+
+From the repository root:
+
+```bash
+npm test
+cd mobile
+npx tsc --noEmit
+npm test -- --runInBand
+```
+
+Backend tests cover the HTTP contract, job lifecycle and AI pipeline logic. Mobile tests cover telemetry and client-side validation. Live provider calls and native device behavior also require manual integration testing.
+
+## Repository structure
+
+| Path | Responsibility |
+| --- | --- |
+| `src/app.js`, `src/server.js` | HTTP application and server startup. |
+| `src/jobs.js`, `src/liveAnalysis.js` | Job lifecycle, mock analysis and live execution. |
+| `src/ai/` | Room interpretation, provider integration, product selection and placement. |
+| `src/openapi.yaml` | REST API specification. |
+| `mobile/` | Expo Router application, state, UI, persistence and monitoring. |
+| `test/` | Backend automated tests. |
+| `docs/` | API contract and monitoring documentation. |
+
+## Deployment
+
+`render.yaml` defines a Node.js web service with a live provider configuration and a health check at `/health`. Configure the provider credentials on Render, verify the deployed service, and set the mobile API base URL to the deployed HTTPS origin before building the APK. Do not bundle provider keys into the client.
+
+## Privacy and limitations
+
+Photos and requirements are uploaded after consent for cloud processing. The live backend sends room data to Gemini and product search queries to SerpAPI. Drafts and saved plans are stored on the user's device; server jobs are in memory and are lost on restart. Optional monitoring can send pseudonymous usage events and error reports to external services.
+
+Product prices and availability can change. Placement points are visual suggestions, not physical measurements or guarantees of fit. The default generated selection respects the budget; manual substitutions can exceed it. The app is a recommendation tool, not a checkout service.
+
+## Documentation
+
+- [API and state contract](docs/API_STATE_CONTRACT.md)
+- [Mobile client guide](mobile/README.md)
+- [Monitoring and user testing](docs/MONITORING.md)
+- [AI assistance disclosure](AI_ASSISTANCE.md)

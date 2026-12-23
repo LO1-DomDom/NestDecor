@@ -1,13 +1,8 @@
-import React, { useCallback, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Share, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { getLocalLog } from './monitor';
 import { formatSummary, summarizeEvents } from './summary';
 
-/**
- * Hidden developer panel (show it behind a long-press or a debug flag).
- * Lets the team read the metrics on the phone and export the raw log when
- * the participant's phone could not reach the analytics server.
- */
 export function MonitoringDebugPanel() {
     const [text, setText] = useState('Nhấn "Cập nhật" để xem số liệu');
 

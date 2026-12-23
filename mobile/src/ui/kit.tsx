@@ -1,3 +1,4 @@
+import { styles } from '../types/preferences';
 import React from 'react';
 import {
   View,
@@ -138,17 +139,17 @@ export const hero: ImageSourcePropType = require('../../assets/rooms/home.jpg');
 export const stylesList = [
   {
     id: 'minimalism',
-    name: 'Tối giản',
+    name: styles.minimalism,
     image: require('../../assets/rooms/clean.jpg'),
   },
   {
     id: 'vintage',
-    name: 'Vintage',
+    name: styles.vintage,
     image: require('../../assets/rooms/vintage.jpg'),
   },
   {
     id: 'scandinavian',
-    name: 'Bắc Âu',
+    name: styles.scandinavian,
     image: require('../../assets/rooms/nordic.jpg'),
   },
 ];

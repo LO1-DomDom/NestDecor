@@ -64,6 +64,7 @@ export interface Sink {
 export const ALLOWED_PROP_KEYS: ReadonlySet<string> = new Set([
     'cold_start',
     'step',
+    'phase',
     'image_missing',
     'source',
     'has_prompt',

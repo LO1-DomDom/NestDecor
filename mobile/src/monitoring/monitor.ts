@@ -109,7 +109,7 @@ export class Monitor {
 let instance: Monitor | null = null;
 let initPromise: Promise<Monitor> | null = null;
 let localSinkRef: LocalSink | null = null;
-const pending: Array<() => void> = [];
+const pending: (() => void)[] = [];
 
 export function initMonitoring(): Promise<Monitor> {
     if (initPromise) return initPromise;

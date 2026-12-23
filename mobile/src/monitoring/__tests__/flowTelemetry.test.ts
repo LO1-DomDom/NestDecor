@@ -141,3 +141,12 @@ describe('createFlowTelemetry', () => {
         expect(finished[1].props?.total_ms).toBe(500);
     });
 });
+
+test('each review phase has its own telemetry label', () => {
+    const { tracked, ft } = setup();
+    const preparing = draft({ phase: 'needs' });
+    ft.onTransition(preparing, { type: 'START_UPLOAD' }, ok(preparing));
+    ft.onTransition({ ...preparing, step: 'Analyzing' }, { type: 'ANALYSIS_SUCCEEDED' }, ok({ ...preparing, phase: 'plan' }));
+    expect(tracked[0].props?.phase).toBe('needs');
+    expect(tracked[1].props?.phase).toBe('needs');
+});

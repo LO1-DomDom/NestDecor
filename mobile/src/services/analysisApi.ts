@@ -1,3 +1,5 @@
+import { uploadFields } from '../types/preferences';
+import type { Result } from '../types/plan';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -11,7 +13,7 @@ export const API_BASE_URL =
   process.env.EXPO_PUBLIC_API_BASE_URL?.trim()
     .replace(/\/+$/, '')
     .replace(/\/api$/, '') ||
-  (Platform.OS === 'web'
+  (__DEV__ && Platform.OS === 'web'
     ? 'http://localhost:3000'
     : devHost && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(devHost)
       ? 'http://' + devHost + ':3000'
@@ -20,15 +22,8 @@ export const API_BASE_URL =
 export type RemoteJobStatus =
   'queued' | 'running' | 'succeeded' | 'rejected' | 'failed';
 
-export interface HealthResponse {
-  status: string;
-  bootId: string;
-  uptimeSeconds?: number;
-  analysisJobs?: number;
-}
-
 export interface JobRejection {
-  code: 'NOT_A_ROOM' | 'TOO_DARK' | 'TOO_BLURRY' | string;
+  code: 'NOT_A_ROOM' | 'TOO_DARK' | 'TOO_BLURRY';
   message: string;
 }
 
@@ -38,7 +33,9 @@ export interface JobErrorInfo {
     | 'AI_RATE_LIMITED'
     | 'AI_INVALID_OUTPUT'
     | 'UPSTREAM_ERROR'
-    | string;
+    | 'NO_SUITABLE_BUNDLE'
+    | 'INVALID_IMAGE'
+    | 'INVALID_PREFERENCES';
   message: string;
   retryable: boolean;
 }
@@ -47,16 +44,22 @@ export interface JobStatusResponse {
   progress?: import('../types/plan').AnalysisProgress;
   elapsedMs?: number;
   jobId: string;
-  roomId?: string;
   status: RemoteJobStatus;
   clientState: 'Analyzing' | 'Succeeded' | 'Rejected' | 'Failed';
   attempt: number;
-  stage: 'queued' | 'analyzing' | 'validating' | 'done' | string;
+  stage:
+    | 'queued'
+    | 'analyzing'
+    | 'searching'
+    | 'evaluating'
+    | 'optimizing'
+    | 'validating'
+    | 'done';
   pollAfterMs: number;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
-  result?: Record<string, unknown>;
+  result?: Result;
   rejection?: JobRejection;
   error?: JobErrorInfo;
   retryAfterMs?: number;
@@ -92,7 +95,7 @@ function parseRetryAfterMs(
 ): number | undefined {
   if (!headerValue) return undefined;
   const seconds = Number(headerValue);
-  if (!Number.isNaN(seconds) && seconds >= 0) {
+  if (Number.isFinite(seconds) && seconds >= 0) {
     return seconds * 1000;
   }
   const dateMs = Date.parse(headerValue);
@@ -116,30 +119,6 @@ async function fetchWithTimeout(
   }
 }
 
-function toCsvByAction(
-  keepReplaceAdd: Record<string, 'keep' | 'replace' | 'add'>,
-  action: 'keep' | 'replace' | 'add',
-): string {
-  return Object.entries(keepReplaceAdd)
-    .filter(([, v]) => v === action)
-    .map(([k]) => k.trim())
-    .filter(Boolean)
-    .join(',');
-}
-
-function normalizeStyle(style: string): string {
-  const s = (style || 'auto').trim().toLowerCase();
-  if (
-    s === 'minimalism' ||
-    s === 'scandinavian' ||
-    s === 'vintage' ||
-    s === 'auto'
-  ) {
-    return s;
-  }
-  return 'auto';
-}
-
 function getHeaderCaseInsensitive(
   headers: Record<string, string> | undefined,
   name: string,
@@ -152,38 +131,10 @@ function getHeaderCaseInsensitive(
   return undefined;
 }
 
-async function fetchHealthRaw(timeoutMs = 70000): Promise<HealthResponse> {
-  const res = await fetchWithTimeout(
-    `${API_BASE_URL}/health`,
-    { method: 'GET', headers: { Accept: 'application/json' } },
-    timeoutMs,
-  );
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    throw new ApiRequestError(
-      `Health failed with ${res.status}`,
-      res.status,
-      'HEALTH_FAILED',
-      parseRetryAfterMs(res.headers.get('Retry-After')),
-    );
-  }
-  return {
-    status: String(data.status ?? 'ok'),
-    bootId: String(data.bootId ?? ''),
-    uptimeSeconds:
-      typeof data.uptimeSeconds === 'number' ? data.uptimeSeconds : undefined,
-    analysisJobs:
-      typeof data.analysisJobs === 'number' ? data.analysisJobs : undefined,
-  };
-}
-
 async function uploadRoomJobRaw(
   draft: RoomDraft,
   opts?: { debugScenario?: string },
 ): Promise<UploadJobResponse> {
-  if (!draft.consentAccepted || !draft.consentTimestamp) {
-    throw new Error('CONSENT_REQUIRED');
-  }
   if (!draft.imageUri || draft.imageMissing) {
     throw new Error('MISSING_IMAGE');
   }
@@ -197,27 +148,7 @@ async function uploadRoomJobRaw(
   const mimeType =
     ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
 
-  const parameters: Record<string, string> = {
-    consentAcceptedAt: draft.consentTimestamp,
-    budgetVnd: String(draft.budget ?? 3000000),
-    minItems: String(draft.minItems ?? 1),
-    maxItems: String(draft.maxItems ?? 6),
-    style: normalizeStyle(draft.style),
-    prompt: (draft.prompt || '').slice(0, 500),
-  };
-
-  const keepItems = toCsvByAction(draft.keepReplaceAdd, 'keep').slice(0, 300);
-  const replaceItems = toCsvByAction(draft.keepReplaceAdd, 'replace').slice(
-    0,
-    300,
-  );
-  const addItems = toCsvByAction(draft.keepReplaceAdd, 'add').slice(0, 300);
-  if (draft.excluded?.length)
-    parameters.excludeItems = draft.excluded.join(',');
-  if (keepItems) parameters.keepItems = keepItems;
-  if (replaceItems) parameters.replaceItems = replaceItems;
-  if (addItems) parameters.addItems = addItems;
-
+  const parameters = uploadFields(draft);
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Idempotency-Key': draft.idempotencyKey,
@@ -245,14 +176,11 @@ async function uploadRoomJobRaw(
       formData.append(k, v);
     }
 
-    const webHeaders: Record<string, string> = { ...headers };
-    delete webHeaders['Content-Type'];
-
     const res = await fetchWithTimeout(
       `${API_BASE_URL}/api/analysis-jobs`,
       {
         method: 'POST',
-        headers: webHeaders,
+        headers,
         body: formData,
       },
       60000,
@@ -289,120 +217,116 @@ async function uploadRoomJobRaw(
         'true';
   }
 
-  const data = (() => {
-    try {
-      return JSON.parse(rawBody) as Record<string, unknown>;
-    } catch {
-      return {} as Record<string, unknown>;
-    }
-  })();
+  const job = parseJob(rawBody, status, retryAfterMs);
+  return { jobId: job.jobId, replayed, job };
+}
 
+function parseJob(
+  body: string,
+  status: number,
+  retryAfterMs?: number,
+  expectedId?: string,
+): JobStatusResponse {
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    data = null;
+  }
   if (status < 200 || status >= 300) {
-    const errObj = (data.error || {}) as Record<string, unknown>;
-    const code = typeof errObj.code === 'string' ? errObj.code : undefined;
-    const message =
-      typeof errObj.message === 'string'
-        ? errObj.message
-        : `Upload failed with status ${status}`;
-    throw new ApiRequestError(message, status, code, retryAfterMs);
+    throw new ApiRequestError(
+      data?.error?.message || `Máy chủ trả lỗi ${status}.`,
+      status,
+      data?.error?.code,
+      retryAfterMs,
+    );
   }
-
-  const job = data as unknown as JobStatusResponse;
-  if (!job.jobId) {
-    throw new Error('INVALID_JOB_RESPONSE_MISSING_JOB_ID');
+  if (
+    !data ||
+    typeof data.jobId !== 'string' ||
+    !data.jobId ||
+    (expectedId && expectedId !== data.jobId) ||
+    !['queued', 'running', 'succeeded', 'failed', 'rejected'].includes(
+      data.status,
+    ) ||
+    (data.status === 'succeeded' && !data.result)
+  ) {
+    throw new ApiRequestError(
+      'Phản hồi phân tích không hợp lệ.',
+      502,
+      'INVALID_RESPONSE',
+      retryAfterMs,
+    );
   }
-
-  return { jobId: job.jobId, replayed, job: { ...job, retryAfterMs } };
+  return { ...data, retryAfterMs };
 }
 
-async function fetchJobStatusRaw(
+async function requestJob(
   jobId: string,
-  deviceId = 'anonymous',
-  timeoutMs = 30000,
-): Promise<JobStatusResponse> {
-  const res = await fetchWithTimeout(
-    `${API_BASE_URL}/api/analysis-jobs/${encodeURIComponent(jobId)}`,
-    {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'X-Device-Id': deviceId,
-      },
-    },
-    timeoutMs,
-  );
-
-  const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-
-  if (!res.ok) {
-    const errObj = (data.error || {}) as Record<string, unknown>;
-    const code = typeof errObj.code === 'string' ? errObj.code : undefined;
-    const message =
-      typeof errObj.message === 'string'
-        ? errObj.message
-        : `Poll failed with status ${res.status}`;
-    throw new ApiRequestError(message, res.status, code, retryAfterMs);
-  }
-
-  const job = data as unknown as JobStatusResponse;
-  return { ...job, jobId: job.jobId || jobId, retryAfterMs };
-}
-
-async function retryAnalysisJobRaw(
-  jobId: string,
-  deviceId = 'anonymous',
+  deviceId: string,
+  method: 'GET' | 'POST',
+  timeoutMs: number,
   debugScenario?: string,
-  timeoutMs = 30000,
-): Promise<{ job: JobStatusResponse; httpStatus: number }> {
+) {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'X-Device-Id': deviceId,
   };
-  if (debugScenario) {
-    headers['X-Debug-Scenario'] = debugScenario;
-  }
-
+  if (debugScenario) headers['X-Debug-Scenario'] = debugScenario;
+  const suffix = method === 'POST' ? '/retry' : '';
   const res = await fetchWithTimeout(
-    `${API_BASE_URL}/api/analysis-jobs/${encodeURIComponent(jobId)}/retry`,
-    { method: 'POST', headers },
+    `${API_BASE_URL}/api/analysis-jobs/${encodeURIComponent(jobId)}${suffix}`,
+    { method, headers },
     timeoutMs,
   );
-
-  const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-
-  if (!res.ok) {
-    const errObj = (data.error || {}) as Record<string, unknown>;
-    const code = typeof errObj.code === 'string' ? errObj.code : undefined;
-    const message =
-      typeof errObj.message === 'string'
-        ? errObj.message
-        : `Retry failed with status ${res.status}`;
-    throw new ApiRequestError(message, res.status, code, retryAfterMs);
-  }
-
-  const job = data as unknown as JobStatusResponse;
-  return { job: { ...job, jobId: job.jobId || jobId, retryAfterMs }, httpStatus: res.status };
+  const retryAfter = parseRetryAfterMs(res.headers.get('Retry-After'));
+  return {
+    job: parseJob(await res.text(), res.status, retryAfter, jobId),
+    httpStatus: res.status,
+  };
 }
 
-// Keep the public API identical to the tested local version.
-export function fetchHealth(timeoutMs = 70000): Promise<HealthResponse> {
-  return withApiTelemetry(track, { method: 'GET', path: '/health' },
-    () => fetchHealthRaw(timeoutMs));
-}
-export function uploadRoomJob(draft: RoomDraft, opts?: { debugScenario?: string }): Promise<UploadJobResponse> {
-  return withApiTelemetry(track, { method: 'POST', path: '/api/analysis-jobs', scenario: opts?.debugScenario },
+export function uploadRoomJob(
+  draft: RoomDraft,
+  opts?: { debugScenario?: string },
+): Promise<UploadJobResponse> {
+  return withApiTelemetry(
+    track,
+    {
+      method: 'POST',
+      path: '/api/analysis-jobs',
+      scenario: opts?.debugScenario,
+    },
     () => uploadRoomJobRaw(draft, opts),
-    r => ({ status: r.replayed ? 200 : 202, replayed: r.replayed }));
+    (r) => ({ status: r.replayed ? 200 : 202, replayed: r.replayed }),
+  );
 }
-export function fetchJobStatus(jobId: string, deviceId = 'anonymous', timeoutMs = 30000): Promise<JobStatusResponse> {
-  return withApiTelemetry(track, { method: 'GET', path: '/api/analysis-jobs/:id' },
-    () => fetchJobStatusRaw(jobId, deviceId, timeoutMs));
+export function fetchJobStatus(
+  jobId: string,
+  deviceId = 'anonymous',
+  timeoutMs = 30000,
+): Promise<JobStatusResponse> {
+  return withApiTelemetry(
+    track,
+    { method: 'GET', path: '/api/analysis-jobs/:id' },
+    () => requestJob(jobId, deviceId, 'GET', timeoutMs).then((r) => r.job),
+  );
 }
-export async function retryAnalysisJob(jobId: string, deviceId = 'anonymous', debugScenario?: string, timeoutMs = 30000): Promise<JobStatusResponse> {
-  const result = await withApiTelemetry(track, { method: 'POST', path: '/api/analysis-jobs/:id/retry', scenario: debugScenario },
-    () => retryAnalysisJobRaw(jobId, deviceId, debugScenario, timeoutMs),
-    r => ({ status: r.httpStatus }));
+export async function retryAnalysisJob(
+  jobId: string,
+  deviceId = 'anonymous',
+  debugScenario?: string,
+  timeoutMs = 30000,
+): Promise<JobStatusResponse> {
+  const result = await withApiTelemetry(
+    track,
+    {
+      method: 'POST',
+      path: '/api/analysis-jobs/:id/retry',
+      scenario: debugScenario,
+    },
+    () => requestJob(jobId, deviceId, 'POST', timeoutMs, debugScenario),
+    (r) => ({ status: r.httpStatus }),
+  );
   return result.job;
 }

@@ -1,3 +1,4 @@
+import { createSentrySink, initSentry, wrapRootComponent } from '../sinks/sentrySink';
 import { MonitoringConfig } from '../config';
 import { MonitoringEvent } from '../types';
 
@@ -11,7 +12,6 @@ const mockSentry = {
 };
 jest.mock('@sentry/react-native', () => mockSentry, { virtual: true });
 
-import { createSentrySink, initSentry, wrapRootComponent } from '../sinks/sentrySink';
 
 const config = (dsn: string | null): MonitoringConfig => ({
     sentryDsn: dsn,

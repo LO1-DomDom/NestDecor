@@ -1,7 +1,7 @@
 export type Offer = {
   id: string;
   needId: string;
-  category: string;
+  needLabel?: string;
   title: string;
   priceVnd: number;
   imageUrl?: string;
@@ -19,9 +19,17 @@ export type Item = Offer & {
     reason: string;
   };
 };
+export type Need = {
+  id: string;
+  label: string;
+  searchQuery: string;
+  priority: 'required' | 'optional';
+  action: 'add' | 'replace';
+};
 export type Result = {
-  roomSummary?: string;
-  detectedObjects?: { category: string; label: string; id: string }[];
+  design?: string;
+  needs?: Need[];
+  detectedObjects?: { label: string; id: string }[];
   plan?: {
     items: Item[];
     summary: string;
@@ -50,30 +58,15 @@ export function pick(item: Item, choices: Choice) {
 export function cost(items: Item[], choices: Choice) {
   return items.reduce((sum, i) => sum + (pick(i, choices)?.priceVnd ?? 0), 0);
 }
-export const labels: Record<string, string> = {
-  desk: 'Bàn làm việc',
-  bed: 'Giường',
-  wardrobe: 'Tủ quần áo',
-  mattress: 'Nệm',
-  lamp: 'Đèn',
-  chair: 'Ghế',
-  rug: 'Thảm',
-  shelf: 'Kệ',
-  plant: 'Cây xanh',
-  curtain: 'Rèm',
-  art: 'Tranh',
-  storage: 'Hộp đựng',
-  cushion: 'Gối',
-  table: 'Bàn',
-  mirror: 'Gương',
-  clock: 'Đồng hồ',
-};
+// Old saved plans without a need label still display their product title.
+export const offerLabel = (offer: Offer) => offer.needLabel || offer.title;
 
 export type AnalysisProgress = {
   phase: 'planning' | 'searching' | 'comparing' | 'placing';
-  groups: string[];
+  needs: { id: string; label: string }[];
   round?: number;
-  category?: string;
+  needId?: string;
+  label?: string;
   attempt?: number;
   finished?: number;
   searches?: number;
@@ -81,5 +74,36 @@ export type AnalysisProgress = {
   budgetVnd: number;
   remainingVnd: number;
   skipped: string[];
-  chosen: Pick<Offer, 'id' | 'category' | 'title' | 'priceVnd' | 'imageUrl'>[];
+  chosen: Pick<Offer, 'id' | 'needId' | 'title' | 'priceVnd' | 'imageUrl'>[];
 };
+
+export function readSavedPlans(json: string): Saved[] {
+  const entries = JSON.parse(json);
+  if (!Array.isArray(entries)) throw new Error('INVALID_SAVED_PLANS');
+  return entries.map((entry) => {
+    const plan = entry?.result?.plan;
+    if (
+      !entry ||
+      typeof entry.id !== 'string' ||
+      typeof entry.image !== 'string' ||
+      !entry.result ||
+      (plan &&
+        (!Array.isArray(plan.items) ||
+          !Number.isFinite(plan.budgetVnd) ||
+          plan.items.some(
+            (item: Item) =>
+              !item?.id ||
+              !Number.isFinite(item.priceVnd) ||
+              !item.placement ||
+              (item.alternatives != null && !Array.isArray(item.alternatives)),
+          )))
+    ) {
+      throw new Error('INVALID_SAVED_PLANS');
+    }
+    return {
+      ...entry,
+      choices: entry.choices ?? {},
+      ratio: entry.ratio > 0 ? entry.ratio : 1.5,
+    };
+  });
+}

@@ -1,4 +1,3 @@
-import React from 'react';
 import {
   View,
   Text,
@@ -10,7 +9,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
 import { Button, green, ink, line, paper, s } from './kit';
-import { Item, Offer, labels, money, options } from '../types/plan';
+import { Item, Offer, offerLabel, money, options } from '../types/plan';
 import { ShopLink, Thumb } from './Product';
 
 export function Alternatives({
@@ -50,7 +49,7 @@ export function Alternatives({
             <View style={{ flex: 1, gap: 5 }}>
               <Text style={s.small}>
                 THAY SẢN PHẨM ·{' '}
-                {(labels[item.category] ?? item.category).toUpperCase()}
+                {(offerLabel(item)).toUpperCase()}
               </Text>
               <Text style={s.title}>Các lựa chọn thay thế</Text>
             </View>

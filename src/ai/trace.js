@@ -28,20 +28,20 @@ export function traceJob(config) {
   const secrets = [config.serpKey, config.geminiKey].filter(Boolean);
   function clean(_, value) {
     if (typeof value !== 'string') return value;
+
     let s = value;
+
     for (const key of secrets)
       s = s
         .replaceAll(key, '[key]')
         .replaceAll(encodeURIComponent(key), '[key]');
-    // Generated product IDs sometimes contain phone-like digit sequences.
+
     if (/^p_[0-9a-f]{18}$/.test(s)) return s;
+
     return s
-      .replace(
-        /(?:https?:\/\/|data:)[^\s]+|[\w.+-]+@[\w.-]+|[A-Za-z0-9_+/=-]{40,}|(?:\+84|0)(?:[ .-]?\d){9,10}(?!\d)/gi,
-        '[hidden]',
-      )
-      .replace(/[\x00-\x1f]/g, ' ')
-      .slice(0, 280);
+      .replace(/data:[^\s]+/gi, '[data]')
+      .replace(/[\w.+-]+@[\w.-]+/g, '[email]')
+      .replace(/(?:\+84|0)(?:[ .-]?\d){9,10}(?!\d)/g, '[phone]');
   }
   let active = true;
   function disable(err) {
@@ -52,7 +52,6 @@ export function traceJob(config) {
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
     console.log('[NestDecor] Log:', file);
-    // Retain only our own recent debug files. Never prune an ongoing job.
     for (const name of fs.readdirSync(folder)) {
       if (
         !/^plan-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[\w-]+-[a-f0-9]{8}\.log$/.test(
@@ -85,15 +84,13 @@ export function traceJob(config) {
   };
 }
 
-// Never serialize a complete error, upstream request or response.
 export function failure(e) {
   return {
     code: e.rejection || e.code || e.name,
-    http: e.details?.status,
+    http: e.details?.status ?? e.status,
     cause: e.cause?.code,
-    paths: e.issues?.map((i) => i.path.join('.') + ' ' + i.code),
-    available: e.details?.availableGroups,
-    minimumVnd: e.details?.minimumRequiredBudgetVnd,
-    categories: e.details?.categories,
+    paths: e.issues?.map(
+      i => i.path.join('.') + ' ' + i.code
+    ),
   };
 }

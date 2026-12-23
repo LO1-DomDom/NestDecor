@@ -15,21 +15,13 @@ interface UseJobPollerOptions {
   maxDelayMs?: number;
   onPoll?: () => void;
   onStatus?: (res: JobStatusResponse) => void;
-  onSucceeded?: (res: JobStatusResponse) => void;
-  onFailed?: (res: JobStatusResponse) => void;
-  onRejected?: (res: JobStatusResponse) => void;
+  onFinished?: (res: JobStatusResponse) => void;
   onJobLost?: (err: ApiRequestError) => void;
 }
 
 function isTransientError(err: unknown): boolean {
   if (err instanceof ApiRequestError) {
-    return (
-      err.status === 429 ||
-      err.status === 502 ||
-      err.status === 503 ||
-      err.status === 504 ||
-      err.status >= 500
-    );
+    return err.status === 429 || err.status >= 500;
   }
   return true;
 }
@@ -55,33 +47,26 @@ export function useJobPoller({
   maxDelayMs = 8000,
   onPoll,
   onStatus,
-  onSucceeded,
-  onFailed,
-  onRejected,
+  onFinished,
   onJobLost,
 }: UseJobPollerOptions) {
   const [appState, setAppState] = useState<AppStateStatus>(() =>
     normalizeAppState(AppState.currentState),
   );
   const [attempt, setAttempt] = useState(0);
-  const [isPolling, setIsPolling] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
 
   const callbacksRef = useRef({
     onPoll,
     onStatus,
-    onSucceeded,
-    onFailed,
-    onRejected,
+    onFinished,
     onJobLost,
   });
   useEffect(() => {
     callbacksRef.current = {
       onPoll,
       onStatus,
-      onSucceeded,
-      onFailed,
-      onRejected,
+      onFinished,
       onJobLost,
     };
   });
@@ -124,7 +109,6 @@ export function useJobPoller({
 
     const runTick = async () => {
       if (cancelled) return;
-      setIsPolling(true);
 
       try {
         callbacksRef.current.onPoll?.();
@@ -136,26 +120,12 @@ export function useJobPoller({
         setAttempt(0);
         callbacksRef.current.onStatus?.(res);
 
-        if (res.status === 'succeeded') {
-          setIsPolling(false);
-          callbacksRef.current.onSucceeded?.(res);
+        if (res.status !== 'queued' && res.status !== 'running') {
+          callbacksRef.current.onFinished?.(res);
           return;
         }
-        if (res.status === 'rejected') {
-          setIsPolling(false);
-          callbacksRef.current.onRejected?.(res);
-          return;
-        }
-        if (res.status === 'failed') {
-          setIsPolling(false);
-          callbacksRef.current.onFailed?.(res);
-          return;
-        }
-
-        const serverHint =
-          res.pollAfterMs > 0 ? res.pollAfterMs : currentDelayMs;
-        currentDelayMs = Math.min(maxDelayMs, Math.max(2000, serverHint));
-        scheduleNext(currentDelayMs);
+        const hint = Math.max(res.pollAfterMs || 0, res.retryAfterMs || 0);
+        scheduleNext(Math.max(hint, res.progress ? 2000 : currentDelayMs));
         currentDelayMs = Math.min(maxDelayMs, Math.round(currentDelayMs * 1.5));
       } catch (err: unknown) {
         if (cancelled) return;
@@ -165,7 +135,6 @@ export function useJobPoller({
           err.status === 404 &&
           err.code === 'JOB_NOT_FOUND'
         ) {
-          setIsPolling(false);
           setLastError('JOB_NOT_FOUND');
           callbacksRef.current.onJobLost?.(err);
           return;
@@ -175,8 +144,7 @@ export function useJobPoller({
         setLastError(message);
 
         if (!isTransientError(err)) {
-          setIsPolling(false);
-          callbacksRef.current.onFailed?.({
+          callbacksRef.current.onFinished?.({
             jobId,
             status: 'failed',
             clientState: 'Failed',
@@ -200,8 +168,7 @@ export function useJobPoller({
           maxDelayMs,
           2000 * 1.5 ** Math.min(errAttempt, 5),
         );
-        const nextDelay =
-          retryAfter && retryAfter > 0 ? Math.min(retryAfter, 30000) : backoff;
+        const nextDelay = retryAfter && retryAfter > 0 ? retryAfter : backoff;
         scheduleNext(nextDelay);
       }
     };
@@ -215,8 +182,6 @@ export function useJobPoller({
   }, [jobId, deviceId, step, enabled, appState, maxDelayMs]);
 
   return {
-    isPolling:
-      enabled && step === 'Analyzing' && appState === 'active' && isPolling,
     isForeground: appState === 'active',
     attempt,
     lastError,
