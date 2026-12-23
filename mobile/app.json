@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "NestDecor",
-    "slug": "mobile",
+    "slug": "nestdecor",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -10,6 +10,7 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.domdom.nestdecor",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -33,6 +34,16 @@
         }
       ]
     ],
-    "scheme": "nestdecor"
+    "scheme": "nestdecor",
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "b0736f8e-afea-416d-93be-aa8d7bd369c3"
+      }
+    }
   }
 }
