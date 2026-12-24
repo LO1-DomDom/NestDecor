@@ -1,0 +1,826 @@
+diff --git a/docs/IMPROVEMENT_LOG.md b/docs/IMPROVEMENT_LOG.md
+new file mode 100644
+index 0000000..85d6e5a
+--- /dev/null
++++ b/docs/IMPROVEMENT_LOG.md
+@@ -0,0 +1,74 @@
++# Monitoring-driven improvement log (T3-05)
++
++Every number below comes from the PostHog Activity export of 2026-12-24 (413 events, 10 sessions, `app_version` 1.0.0, from the 1.0.1 APK release), the Sentry issue export (3 issues) and the questionnaire (7 responses). Raw exports stay out of Git (they contain IP addresses); per-session figures are in [USER_TESTING_REPORT.md](USER_TESTING_REPORT.md). Reproduce the aggregates with:
++
++```
++cd mobile
++npx --yes tsx scripts/analyze-monitoring.ts export.csv --version 1.0.0
++```
++
++## 1. Data used and how it was cleaned
++
++| Source | Content | Used as |
++| --- | --- | --- |
++| PostHog export | 10 sessions: 1 simulated-503 session (21 Dec, excluded automatically), 1 developer session (23 Dec), 5 external completed sessions, 3 short sessions without a flow | Behaviour and latency |
++| Sentry export | 3 issues, all `api_request_failed` warnings; no crash, no unhandled error | Reliability |
++| Questionnaire | 7 responses, SUS mean 73.2 | Satisfaction |
++
++All sessions report `app_version = 1.0.0` although the tested APK is release 1.0.1: `EXPO_PUBLIC_APP_VERSION` was not changed for that build. The data come from one build, so nothing is mixed, but future builds must set the variable to the release number so before and after can be separated.
++
++## 2. Reading the numbers
++
++- Reliability is good: 287 API calls, 1% errors, no network errors, no crash. Every failure (HTTP 429 on submit, job lost with 404, photo rejected as "not a room", "no suitable bundle") was recovered by the participant in the same session. The 404 `JOB_NOT_FOUND` followed by a resubmit with the same idempotency key is the recovery path defined in the API contract working in production.
++- The cost of reliability is time. Analysis of the photo takes 3 s when the server is warm and 16-20 s when it is not; product search takes 46-113 s (median 65 s).
++- Interaction metrics are partly unusable: `plan_saved` fired 17 times in one session, `flow_interrupted` never fired, and `item_action` / `product_link_opened` do not exist in the 1.0.1 APK.
++
++## 3. Choosing the problem
++
++| ID | Observation | Evidence from two or more sources | Sessions affected | Severity (1-4) |
++| --- | --- | --- | --- | --- |
++| C1 | First photo upload after the server has been idle is 12-14 s; 0.6 s when warm | PostHog `api_request` POST durations; PostHog analysis totals; P05 "AI wait sometimes long"; the pattern follows idle time, not network | 4 of 5 external sessions (+ developer) | 3 |
++| C2 | Product search takes 46-113 s | PostHog `analysis_finished` (plan phase) and 28-60 polls; P05 | 5 of 5 | 3 |
++| C3 | Transient errors (429, job lost, rejection, no bundle) | PostHog + Sentry (matched to the second) | 4 sessions, all recovered | 2 |
++| C4 | Product trust and review quality | P03 only | 1 | 2 |
++
++Selected: **C1**. It is the one problem with an identified, testable cause, a fix that fits the time left, and a direct metric. C2 depends on the AI and search providers and needs a product decision (progress messages or streaming results). C3 is already handled by design. C4 is a single comment.
++
++Cause of C1. The first upload after at least 18 minutes of silence took 14.4, 14.1, 12.5 and 12.8 s in the four external sessions, and 9.7 s in the developer's. The only session that started 3 minutes after the previous one uploaded in 0.6 s. Later requests in the same session (needs, plan) took 0.1-1 s, and status polls 0.15 s. The backend returns 202 immediately (`src/app.js` does no heavy work before responding), the render.yaml deploys on the free plan, and free instances sleep after about 15 minutes of inactivity. The best explanation is a sleeping server being woken by the first upload. This is an inference: the server's own logs were not available.
++
++## 4. Change
++
++- **Hypothesis.** If the app pings `GET /health` when it opens and when it returns to the foreground (at most once per 10 minutes), the server wakes while the participant is still picking a photo, and the first upload no longer includes the wake-up.
++- **Change.** `mobile/src/services/warmUp.ts` (new, with 6 unit tests), `warmUpBackend` in `analysisApi.ts`, one `useEffect` in `App.tsx`. The ping goes through the existing API telemetry, so it appears as `api_request` to `/health` and records the real wake-up time.
++- **Not done on purpose.** An external uptime monitor pinging every 10 minutes, or a paid instance, would remove the wait for everyone. Both need an account outside the repository and are recommended as follow-up.
++- **Success criterion, set before measuring.** For sessions starting after at least 15 minutes without traffic: first upload under 3 s at the median and analysis total under 6 s at the median (before: 12.5-14.4 s and 16-20 s). The `/health` call is expected to absorb the 8-14 s instead.
++
++## 5. Before and after
++
++| Metric (sessions after at least 15 min idle) | Before (APK 1.0.1, reported as 1.0.0, n = 4 external) | After |
++| --- | --- | --- |
++| First upload (POST) | 12.5, 12.8, 14.1, 14.4 s (median 13.5 s) | **not yet measured** |
++| Analysis total, photo step | 16, 16, 17, 20 s (median 16.5 s) | **not yet measured** |
++| `/health` duration at app start | not recorded | **not yet measured** |
++
++Verification status: the change compiles, `tsc` is clean and 59 tests pass, including the cases debounce, shared in-flight request, offline failure and HTTP error. The effect on users is **not verified yet**: it needs the APK rebuilt from this change (with `EXPO_PUBLIC_APP_VERSION=1.0.2`) and at least three new sessions that start after more than 15 minutes of idle time. Then:
++
++```
++npx --yes tsx scripts/analyze-monitoring.ts export.csv --version 1.0.0 > before.txt
++npx --yes tsx scripts/analyze-monitoring.ts export.csv --version 1.0.2 > after.txt
++```
++
++Fill the table above and keep the section 4 criterion unchanged. If the criterion is not met, record that result and the likely reason (for example the ping finished after the upload started because the participant skipped photo selection).
++
++## 6. Second finding: PostHog stores IP addresses
++
++All 413 exported events contain the client IP address plus a city, coordinates and postal code derived from it. Anonymous participants and the consent text promise no personal information. Action: enable "Discard client IP data" in the PostHog project settings, reword the consent text, and re-export a few events to confirm the columns are empty. This is not yet applied.
++
++## 7. Limitations
++
++- Small convenience sample: 5 external completed sessions and 7 questionnaire responses; three responses have no monitoring session.
++- The idle gap is measured from the previous event of any device, which is a proxy for server idleness.
++- One cause (a sleeping server) is inferred from timing, not from server logs.
++- The developer's session and a simulated failure are excluded; the other sessions are on the same Wi-Fi/4G variety as the participants' phones, which was not controlled.
++- A faster first request does not shorten the product search, which remains the longest wait (C2).
++- Sentry recorded warnings only, so crash-free session rate cannot be reported.
+diff --git a/docs/MONITORING.md b/docs/MONITORING.md
+index eb7890c..2709913 100644
+--- a/docs/MONITORING.md
++++ b/docs/MONITORING.md
+@@ -47,8 +47,10 @@ Events include a timestamp, a pseudonymous installation ID and a session ID.
+ | `analysis_finished` | Terminal job outcome, phase, duration and poll count. |
+ | `api_request` | API endpoint, method, status, success, duration and sanitized error code. |
+ | `result_viewed`, `plan_saved` | Result view and local plan save. |
++| `item_action` | Plan editing on the plan screen; `action` is `replace`, `remove`, `revert` (back to the original product) or `restore_all`. |
++| `product_link_opened` | Tap on a product link; `ok` is false when the device could not open it. |
+ 
+-The event type also defines `item_action`, `product_link_opened` and `server_restart_detected`; these are not emitted by the current production flow. Do not report these as measured interactions without adding and verifying instrumentation.
++The event type also defines `server_restart_detected`, which the current flow does not emit; do not report it as measured. `item_action` and `product_link_opened` are emitted from release 1.0.2 onwards. Earlier APKs do not send them, so filter by `app_version` before comparing.
+ 
+ ## Metrics
+ 
+@@ -67,10 +69,25 @@ The local summary is calculated in [summary.ts](../mobile/src/monitoring/summary
+ | API error rate | Unsuccessful API events divided by all API events, including polls. |
+ | API latency | p50/p95 of API request duration; slow calls exceed 8 seconds. |
+ | Network errors | API events with status zero. |
++| Plan edits | Count of `item_action` events by action. |
++| Plan save rate | Sessions with `plan_saved` divided by sessions with a result view. |
++| Product links | `product_link_opened` events, with the number that failed to open. |
+ | Crash-free sessions | Sentry dashboard metric, only after verified native instrumentation. |
+ 
+ Observe, needs and plan jobs are recorded separately using the phase property. Local analysis counts and durations aggregate all jobs, not whole end-to-end user flows; filter by phase for stage-specific analysis. Percentiles use the nearest-rank method. Ratios with zero denominators are unavailable. The funnel counts are session-level proxies rather than a matched per-task cohort; restored jobs may cross sessions. Use participant observation for actual task completion rates. Sessions tagged with debug scenarios are excluded by the default local summary.
+ 
++### Analysing exported data
++
++`mobile/scripts/analyze-monitoring.ts` runs the same `summarizeEvents` on a PostHog Activity CSV export or on the JSON exported from the monitoring panel:
++
++```
++cd mobile
++npx --yes tsx scripts/analyze-monitoring.ts export.csv --version 1.0.2 --since 2026-12-24
++npx --yes tsx scripts/analyze-monitoring.ts --compare before.csv after.csv --version 1.0.2
++```
++
++Versions ending in `-dev` are dropped unless `--version` is given. Use `--phase observe|needs|plan` for stage-specific numbers.
++
+ ## User-testing procedure
+ 
+ 1. Record the app version, backend provider mode, device type and build used. For actual shopping recommendations, use live mode with valid provider credentials.
+diff --git a/docs/USER_TESTING_REPORT.md b/docs/USER_TESTING_REPORT.md
+new file mode 100644
+index 0000000..389b41e
+--- /dev/null
++++ b/docs/USER_TESTING_REPORT.md
+@@ -0,0 +1,93 @@
++# User testing report (T3-04)
++
++NestDecor, Android APK release 1.0.1 (the monitoring events report `app_version` 1.0.0 because `EXPO_PUBLIC_APP_VERSION` was not updated for that build), 24 December 2026. Data: questionnaire (7 responses), PostHog event export (413 events), Sentry issue export (3 issues). Raw exports are not committed because they contain IP addresses and device-linked identifiers; only aggregates and an anonymised survey table are ([survey-anonymized.csv](evidence/survey-anonymized.csv)).
++
++## 1. Method
++
++- **Tasks.** Six representative tasks: T1 create a room, consent and analyse a photo; T2 correct detected items, set budget/style/wishes and confirm needs; T3 return after an interruption; T4 replace or remove one item; T5 save a plan, find it again and open a product link; T6 recover from a rejected photo. Scripts and facilitator guide: `NestDecor_UserTesting_Kit_VI.docx`.
++- **Participants.** 7 questionnaire respondents, all aged 18-22 and tested on their own Android phone. 3 currently rent a room, 1 rented before, 3 never rented. Online furniture shopping: 1 monthly, 4 a few times a quarter, 2 a few times a year. The questionnaire is anonymous (no name, e-mail or account). Participant IDs below (P01-P07) were assigned by response order; the codes respondents typed (initials plus date of birth) were dropped because they identify a person.
++- **Instruments.** System Usability Scale (SUS, 10 items), per-task ease (1-5), usefulness and reuse intention (1-5), three open questions. App behaviour was recorded by the monitoring described in [MONITORING.md](MONITORING.md).
++- **Scope check against the brief.** The brief requires at least five participants outside the team who actually used the app. The questionnaire alone does not prove use, so section 4 triangulates it with monitoring. Confirmation that every participant is outside the team is the group's responsibility and is not verifiable from the data.
++
++## 2. Questionnaire results
++
++| Measure | Result (n = 7) |
++| --- | --- |
++| SUS score | mean **73.2**, median 77.5, SD 14.6, range 50.0-95.0 |
++| Respondents at or above the usual 68 benchmark | 4 of 7 (P04 scored 67.5) |
++| Usefulness (1-5) | mean 3.86 |
++| Reuse intention (1-5) | mean 4.00 |
++
++Per-participant SUS: P01 82.5, P02 50.0, P03 62.5, P04 67.5, P05 77.5, P06 95.0, P07 77.5.
++
++Task ease (1 very hard, 5 very easy):
++
++| Task | Mean | Rated 3 or lower |
++| --- | --- | --- |
++| T1 Create room and analyse photo | 3.86 | 2 of 7 |
++| T2 Edit items, set requirements | 4.00 | 2 of 7 |
++| T3 Return after interruption | 3.71 | 3 of 7 |
++| T4 Replace or remove an item | 3.71 | 3 of 7 |
++| T5 Save, find, open link | 4.14 | 1 of 7 |
++| T6 Recover from rejected photo | 3.71 | 3 of 7 |
++
++SUS items with the weakest result (after reversing negative items): "I would use this frequently" (3.29 of 5), "functions are well integrated" (3.71), "too much inconsistency" (2.29, lower is better) and "unnecessarily complex" (2.14, lower is better). Participants disagreed most with "I needed to learn a lot first" (mean 2.0) and "I needed technical help" (1.86), which supports learnability.
++
++### Open feedback (translated from Vietnamese)
++
++| Theme | Participants | Quote |
++| --- | --- | --- |
++| Useful idea, fits budget, saves time | P03, P05 | "Gives suggestions that fit the budget, with prices and placement on the room photo" |
++| Easy to use / clear interface | P04, P07 | "The interface is easy to use" |
++| Finds what the room lacks | P01 | "Finds the items the room needs or is missing" |
++| Waiting for the AI is long | P05 | "Waiting for the AI is sometimes a bit long. I hope speed improves and there are more product choices" |
++| Trust in product quality and reviews | P03 | "Images and seller information sometimes differ a lot from the item received" (asks for filtering of fake reviews) |
++| Navigation between screens unclear | P04 | "Transitions between pages are sometimes hard to understand" (UI 7.5/10, UX 6/10) |
++| Privacy / security concern | P07 | "Security" |
++| More photos | P01 | "The app should allow choosing more photos" |
++
++## 3. Observed behaviour (monitoring)
++
++Five sessions outside the development team contain a full flow from photo to result. Session IDs are replaced by letters. Sessions of the developer (23 December) and the simulated-failure session (21 December) are excluded.
++
++| Session | Idle before (any device) | First photo upload | First analysis total | Needs | Product search | Photo to first result | Notes |
++| --- | --- | --- | --- | --- | --- | --- | --- |
++| A | > 15 h | 14.4 s | 17 s | 4 s | 46 s | 2.1 min | Completed a second round; 17 `plan_saved` events |
++| B | 29 min | 14.1 s | 20 s | 6 s | 113 s | 12.7 min | Longest session; photo chosen twice |
++| C | 3 min | **0.6 s** | 3 s | 3 s | 56 s | 4.9 min | Job lost (404), recovered by resubmitting |
++| D | 38 min | 12.5 s (after one HTTP 429) | 16 s | 3 s | 69 s | 6.1 min | First submit failed, second succeeded |
++| E | 18 min | 12.8 s | 16 s, **rejected NOT_A_ROOM** | 2-3 s | 65 s | 6.3 min | New photo accepted in 3 s; one `NO_SUITABLE_BUNDLE` failure, recovered |
++
++- Funnel across all non-debug sessions, including the developer's own: 7 reached photo selection, 6 gave consent, 6 tapped analyse, 6 viewed a result. The one drop-off was a session that selected photos three times and never gave consent.
++- Technical reliability (same sessions): of 26 analysis jobs, 23 succeeded, 1 was rejected (not a room) and 2 failed (one HTTP 429 on submission, one no-suitable-bundle). All three were recovered by the participant in the same session. 287 API calls, 1% errors, no network errors.
++- Sentry shows 3 issues (`api_request_failed`, shown as "handleEvent" in the export) that match PostHog to the second: the 429 in session D, the 404 `JOB_NOT_FOUND` in session C and the simulated 503 of 21 December. No crash or unhandled JavaScript error was recorded.
++
++### Usability problems found
++
++| ID | Problem | Evidence | Severity |
++| --- | --- | --- | --- |
++| U1 | First photo upload after the server has been idle takes 10-14 s (the analysis step appears frozen) | First upload 12.5-14.4 s in 4 of 4 external sessions after at least 18 min idle (9.7 s in the developer's session); 0.6 s after a 3 min gap; P05 reports long waits | 3 (major) |
++| U2 | Product search takes 46-113 s (median 65 s) with 28-60 status polls | Sessions A-E; P05 comment | 3 (major) |
++| U3 | Product trustworthiness unclear (review quality, fake reviews) | P03 | 2 (moderate, product scope) |
++| U4 | Screen transitions hard to follow | P04, lowest-rated SUS consistency item | 2 (moderate) |
++| U5 | Wrong photo gives a hard rejection with long first wait (session E waited 15.7 s to be told it is not a room) | Session E | 2 |
++
++## 4. Triangulation and gaps
++
++- The questionnaire has 7 responses; monitoring shows 5 external completed sessions. Responses 5-7 (submitted in the evening) have no matching monitoring session at all. They may have used another build, been offline, or the events were not exported yet. They are reported as questionnaire data only and need an observation record before they count as "used the app".
++- All 7 respondents rated T3 and T6, yet monitoring contains no `flow_interrupted` events and only one rejected photo. Either tasks were rated without being performed or the interruption event does not fire for the way participants switched apps. T3 and T6 scores are therefore not reliable.
++- The facilitator observation sheet (task time, errors, think-aloud notes) is not part of this dataset. It is the strongest evidence of direct use and should be attached to the final report if it exists.
++
++## 5. Limitations
++
++- Convenience sample of 7 young adults; no participant over 22. Percentages from n = 7 are indicative only.
++- The SUS wording of items 9 and 10 in the form differs slightly from the standard translation, so scores are comparable to the 68 benchmark only approximately.
++- Waiting times depend on the free hosting tier and on the time since the last request; they are not representative of a production service.
++- Session-level monitoring cannot be linked to individual questionnaire responses by design (anonymity), so no per-person analysis is possible.
++- `plan_saved` fired 17 times in session A, so it measures save actions or autosaves and is not a reliable "saved once" rate.
++- The 1.0.1 APK does not send `item_action` or `product_link_opened`, so T4 and T5 are only measured by self-report.
++
++## 6. Privacy findings
++
++- The monitoring backend (PostHog) stores each event's client IP address and a derived city, coordinates and postal code, although the app does not send them and person profiles are disabled. The consent text says no personal information is recorded. Action: enable "Discard client IP data" in the PostHog project settings and reword the consent text; delete the already stored events if the group does not need them.
++- Respondents typed a participant code made of name initials and date of birth. Together these identify a person, which contradicts the anonymity promised in the consent text. Action: replace the codes in the response sheet with `P01`... (or delete the column), restrict the sheet's sharing, and keep the original codes out of any submitted material.
+diff --git a/docs/evidence/survey-anonymized.csv b/docs/evidence/survey-anonymized.csv
+new file mode 100644
+index 0000000..bda8ae5
+--- /dev/null
++++ b/docs/evidence/survey-anonymized.csv
+@@ -0,0 +1,8 @@
++participant,age_band,rental_experience,online_furniture_shopping,task_ease_T1,task_ease_T2,task_ease_T3,task_ease_T4,task_ease_T5,task_ease_T6,sus_q1,sus_q2,sus_q3,sus_q4,sus_q5,sus_q6,sus_q7,sus_q8,sus_q9,sus_q10,sus_score,usefulness,reuse_intent
++P01,18-22,never rented,few times a quarter,3,4,4,4,4,4,3,2,5,1,4,2,4,1,5,2,82.5,4,4
++P02,18-22,currently renting,few times a quarter,3,3,3,3,3,3,3,3,3,2,2,3,3,3,3,3,50.0,3,3
++P03,18-22,rented before,few times a year,4,4,3,3,4,3,3,2,4,4,3,3,4,2,4,2,62.5,4,3
++P04,18-22,never rented,few times a quarter,4,3,3,4,4,4,2,3,4,1,4,3,4,2,4,2,67.5,3,4
++P05,18-22,currently renting,monthly,5,5,4,4,5,3,3,2,4,1,4,2,5,2,3,1,77.5,4,5
++P06,18-22,never rented,few times a year,4,5,5,5,5,5,5,1,4,2,5,1,5,1,5,1,95.0,5,5
++P07,18-22,currently renting,few times a quarter,4,4,4,3,4,4,4,2,4,2,4,2,4,1,5,3,77.5,4,4
+diff --git a/mobile/App.tsx b/mobile/App.tsx
+index 76fe562..290dd5d 100644
+--- a/mobile/App.tsx
++++ b/mobile/App.tsx
+@@ -6,6 +6,7 @@ import {
+   ScrollView,
+   Image,
+   ActivityIndicator,
++  AppState,
+   BackHandler,
+   Platform,
+   Linking,
+@@ -39,6 +40,7 @@ import {
+   JobStatusResponse,
+   retryAnalysisJob,
+   uploadRoomJob,
++  warmUpBackend,
+ } from './src/services/analysisApi';
+ import { transitionDraft } from './src/state/flowMachine';
+ import { Button, green, hero, ink, Link, paper, s } from './src/ui/kit';
+@@ -84,6 +86,14 @@ function App() {
+   useEffect(() => {
+     void initMonitoring().catch(() => {});
+   }, []);
++  useEffect(() => {
++    // The hosted backend sleeps when idle; wake it while the user picks a photo.
++    void warmUpBackend();
++    const sub = AppState.addEventListener('change', (s) => {
++      if (s === 'active') void warmUpBackend();
++    });
++    return () => sub.remove();
++  }, []);
+   const [loaded, setLoaded] = useState(false),
+     [offline, setOffline] = useState(false),
+     [lastJob, setLastJob] = useState<JobStatusResponse>();
+diff --git a/mobile/scripts/analyze-monitoring.ts b/mobile/scripts/analyze-monitoring.ts
+new file mode 100644
+index 0000000..19cd692
+--- /dev/null
++++ b/mobile/scripts/analyze-monitoring.ts
+@@ -0,0 +1,221 @@
++/**
++ * Offline analysis of NestDecor monitoring data (Assignment 3, T3-05).
++ *
++ * Input: a PostHog "Export" CSV of events, or the JSON exported from the in-app
++ * monitoring panel (array of events, or { events: [...] }).
++ *
++ * Usage (run from mobile/):
++ *   npx --yes tsx scripts/analyze-monitoring.ts <file> [--version 1.0.1] [--phase observe|needs|plan] [--since 2026-12-24] [--until 2026-12-26] [--json]
++ *   npx --yes tsx scripts/analyze-monitoring.ts --compare <before-file> <after-file> [same filters]
++ *
++ * Filters: --phase keeps events of one job phase (events without a phase are kept). --version keeps only events with that app_version (default: drop versions ending in "-dev").
++ * Metric definitions are in docs/MONITORING.md. No data leaves your machine.
++ */
++import { readFileSync } from 'fs';
++import { formatSummary, MonitoringSummary, summarizeEvents } from '../src/monitoring/summary';
++import { EventProps, MonitoringEvent, MonitoringEventName } from '../src/monitoring/types';
++
++/** Minimal RFC 4180 CSV parser (quoted fields, doubled quotes, embedded newlines). */
++export function parseCsv(text: string): string[][] {
++    const rows: string[][] = [];
++    let row: string[] = [];
++    let field = '';
++    let quoted = false;
++    for (let i = 0; i < text.length; i++) {
++        const c = text[i];
++        if (quoted) {
++            if (c === '"' && text[i + 1] === '"') {
++                field += '"';
++                i++;
++            } else if (c === '"') quoted = false;
++            else field += c;
++        } else if (c === '"') quoted = true;
++        else if (c === ',') {
++            row.push(field);
++            field = '';
++        } else if (c === '\n' || c === '\r') {
++            if (c === '\r' && text[i + 1] === '\n') i++;
++            row.push(field);
++            field = '';
++            if (row.some((v) => v !== '')) rows.push(row);
++            row = [];
++        } else field += c;
++    }
++    row.push(field);
++    if (row.some((v) => v !== '')) rows.push(row);
++    return rows;
++}
++
++export interface Loaded {
++    event: MonitoringEvent;
++    version?: string;
++}
++
++function parseTime(v: unknown): string {
++    // PostHog exports use microseconds and a space separator ("2026-12-23 10:34:30.477000+00:00").
++    const t = String(v).replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1');
++    return new Date(t).toISOString();
++}
++
++function coerce(v: string): string | number | boolean {
++    if (v === 'True' || v === 'true') return true;
++    if (v === 'False' || v === 'false') return false;
++    if (v.trim() !== '' && !Number.isNaN(Number(v)) && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v);
++    return v;
++}
++
++function toLoaded(
++    name: unknown,
++    ts: unknown,
++    distinct: unknown,
++    props: Record<string, unknown>
++): Loaded | null {
++    if (typeof name !== 'string' || name.startsWith('$') || !ts) return null;
++    const flat: EventProps = {};
++    for (const [k, v] of Object.entries(props)) {
++        // Drop PostHog-added properties (geo, ip, lib...) and ids: they are not app metrics.
++        if (k.startsWith('$') || k === 'distinct_id' || k === 'app_version') continue;
++        if (v === null || ['string', 'number', 'boolean'].includes(typeof v)) flat[k] = v as EventProps[string];
++    }
++    return {
++        event: {
++            name: name as MonitoringEventName,
++            props: flat,
++            ts: parseTime(ts),
++            sessionId: String(props.$session_id ?? props.sessionId ?? 'unknown'),
++            anonId: String(distinct ?? props.distinct_id ?? 'unknown'),
++        },
++        version: props.app_version === undefined ? undefined : String(props.app_version),
++    };
++}
++
++export function loadEvents(path: string): Loaded[] {
++    const raw = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
++    if (raw.trimStart().startsWith('[') || raw.trimStart().startsWith('{')) {
++        const parsed = JSON.parse(raw);
++        const list: any[] = Array.isArray(parsed) ? parsed : parsed.events;
++        return list
++            .map((e): Loaded | null =>
++                e.props
++                    ? { event: { ...e } as MonitoringEvent }
++                    : toLoaded(e.event, e.timestamp, e.distinct_id, e.properties ?? {})
++            )
++            .filter((e): e is Loaded => !!e);
++    }
++    const rows = parseCsv(raw);
++    const head = rows[0].map((h) => h.trim().toLowerCase());
++    const col = (names: string[]) => head.findIndex((h) => names.includes(h));
++    const iEvent = col(['event', '*.event']);
++    const iTs = col(['timestamp', '*.timestamp', 'time']);
++    const iDistinct = col(['distinct_id', '*.distinct_id', 'person distinct id', 'distinct id']);
++    const iProps = col(['properties', '*.properties']);
++    // PostHog "flattened" export: one column per property, named "*.properties.<name>".
++    const propCols = head
++        .map((h, i) => ({ h, i }))
++        .filter(({ h }) => h.startsWith('*.properties.'))
++        .map(({ h, i }) => ({ key: h.slice('*.properties.'.length), i }));
++    if (iEvent < 0 || iTs < 0 || (iProps < 0 && propCols.length === 0)) {
++        throw new Error(
++            `CSV needs the columns event, timestamp and properties (or *.properties.<name>). Found: ${head.slice(0, 12).join(', ')}...`
++        );
++    }
++    const out: Loaded[] = [];
++    for (const r of rows.slice(1)) {
++        let props: Record<string, unknown> = {};
++        if (iProps >= 0) {
++            try {
++                props = JSON.parse(r[iProps] || '{}');
++            } catch {
++                continue;
++            }
++        } else {
++            for (const { key, i } of propCols) {
++                if (r[i] !== undefined && r[i] !== '') props[key] = coerce(r[i]);
++            }
++        }
++        const e = toLoaded(r[iEvent], r[iTs], iDistinct >= 0 ? r[iDistinct] : undefined, props);
++        if (e) out.push(e);
++    }
++    return out;
++}
++
++export interface Filters {
++    version?: string;
++    phase?: string;
++    since?: string;
++    until?: string;
++}
++
++/** The local log carries no app_version, so a missing version passes the version filter. */
++export function applyFilters(items: Loaded[], f: Filters): MonitoringEvent[] {
++    return items
++        .filter(({ event: e, version: v }) => {
++            if (f.version) {
++                if (v !== undefined && v !== f.version) return false;
++            } else if (v && v.endsWith('-dev')) return false;
++            if (f.phase && typeof e.props.phase === 'string' && e.props.phase !== f.phase) return false;
++            if (f.since && e.ts < new Date(f.since).toISOString()) return false;
++            if (f.until && e.ts >= new Date(new Date(f.until).getTime() + 86_400_000).toISOString()) return false;
++            return true;
++        })
++        .map((x) => x.event);
++}
++
++function metricRows(s: MonitoringSummary): [string, string][] {
++    const pc = (v: number | null) => (v === null ? 'n/a' : `${(v * 100).toFixed(0)}%`);
++    const sec = (v: number | null) => (v === null ? 'n/a' : `${(v / 1000).toFixed(1)}s`);
++    const i = s.interaction;
++    const r = s.reliability;
++    return [
++        ['Users / sessions', `${s.users} / ${s.sessions}`],
++        ['Task completion (result viewed / analyze tapped)', pc(i.taskCompletionRate)],
++        ['Biggest drop-off', i.biggestDropOff ?? 'none'],
++        ['Blocked upload attempts', String(i.uploadBlocked.total)],
++        ['Interruption resume rate', pc(i.interruptions.resumeRate)],
++        ['Item actions (replace/remove/...)', JSON.stringify(i.plan.itemActions.byAction)],
++        ['Save rate (sessions saved / result views)', pc(i.plan.saveRate)],
++        ['Product links opened (failed)', `${i.plan.productLinkOpened} (${i.plan.productLinkFailed})`],
++        ['Analysis success rate', pc(r.analysis.successRate)],
++        ['Analysis failure rate (technical)', pc(r.analysis.failureRate)],
++        ['Analysis time p50 / p95', `${sec(r.analysis.durationMs.p50)} / ${sec(r.analysis.durationMs.p95)}`],
++        ['API error rate', pc(r.api.errorRate)],
++        ['API latency p50 / p95', `${sec(r.api.durationMs.p50)} / ${sec(r.api.durationMs.p95)}`],
++        ['Retries', String(r.retries)],
++    ];
++}
++
++function arg(name: string): string | undefined {
++    const i = process.argv.indexOf(name);
++    return i >= 0 ? process.argv[i + 1] : undefined;
++}
++
++function summarizeFile(path: string, f: Filters): MonitoringSummary {
++    return summarizeEvents(applyFilters(loadEvents(path), f));
++}
++
++function main(): void {
++    const filters: Filters = { version: arg('--version'), phase: arg('--phase'), since: arg('--since'), until: arg('--until') };
++    const compareIdx = process.argv.indexOf('--compare');
++    if (compareIdx >= 0) {
++        const [a, b] = [process.argv[compareIdx + 1], process.argv[compareIdx + 2]];
++        const before = metricRows(summarizeFile(a, filters));
++        const after = metricRows(summarizeFile(b, filters));
++        console.log('| Metric | Before | After |\n|---|---|---|');
++        before.forEach(([k, v], i) => console.log(`| ${k} | ${v} | ${after[i][1]} |`));
++        return;
++    }
++    const file = process.argv.slice(2).find((a) => !a.startsWith('--') && a !== filters.version && a !== filters.phase && a !== filters.since && a !== filters.until);
++    if (!file) {
++        console.error('Usage: analyze-monitoring.ts <file> [--version x] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json] | --compare <before> <after>');
++        process.exit(1);
++    }
++    const summary = summarizeFile(file, filters);
++    if (process.argv.includes('--json')) console.log(JSON.stringify(summary, null, 2));
++    else {
++        console.log(formatSummary(summary));
++        console.log('\n| Metric | Value |\n|---|---|');
++        metricRows(summary).forEach(([k, v]) => console.log(`| ${k} | ${v} |`));
++    }
++}
++
++if (require.main === module) main();
+diff --git a/mobile/src/monitoring/__tests__/summary.test.ts b/mobile/src/monitoring/__tests__/summary.test.ts
+index 3b937bc..41059b9 100644
+--- a/mobile/src/monitoring/__tests__/summary.test.ts
++++ b/mobile/src/monitoring/__tests__/summary.test.ts
+@@ -118,3 +118,33 @@ describe('summarizeEvents', () => {
+         expect(formatSummary(empty)).toContain('n/a');
+     });
+ });
++
++describe('summarizeEvents: plan screen', () => {
++    it('counts item actions, saved sessions and product link opens', () => {
++        const events = [
++            ev('u1', 's1', 'result_viewed', {}),
++            ev('u1', 's1', 'item_action', { action: 'replace' }),
++            ev('u1', 's1', 'item_action', { action: 'remove' }),
++            ev('u2', 's2', 'item_action', { action: 'replace' }),
++            ev('u2', 's2', 'result_viewed', {}),
++            ev('u1', 's1', 'plan_saved', {}),
++            ev('u1', 's1', 'plan_saved', {}),
++            ev('u1', 's1', 'product_link_opened', { ok: true }),
++            ev('u2', 's2', 'product_link_opened', { ok: false }),
++        ];
++        const plan = summarizeEvents(events).interaction.plan;
++        expect(plan.itemActions).toEqual({ total: 3, byAction: { replace: 2, remove: 1 } });
++        expect(plan.planSaved).toBe(1);
++        expect(plan.saveRate).toBe(0.5);
++        expect(plan.productLinkOpened).toBe(1);
++        expect(plan.productLinkFailed).toBe(1);
++    });
++
++    it('reports null save rate when nobody viewed a result', () => {
++        expect(summarizeEvents([ev('u1', 's1', 'app_opened', {})]).interaction.plan.saveRate).toBeNull();
++    });
++
++    it('prints the plan line', () => {
++        expect(formatSummary(summarizeEvents([]))).toContain('Plan: item actions 0');
++    });
++});
+diff --git a/mobile/src/monitoring/summary.ts b/mobile/src/monitoring/summary.ts
+index b7663e7..bcab2f3 100644
+--- a/mobile/src/monitoring/summary.ts
++++ b/mobile/src/monitoring/summary.ts
+@@ -24,6 +24,15 @@ export interface MonitoringSummary {
+         biggestDropOff: string | null;
+         uploadBlocked: { total: number; byReason: Record<string, number> };
+         interruptions: { interrupted: number; resumed: number; resumeRate: number | null };
++        /** Plan editing and outcome (Plan screen). Sessions are counted once each. */
++        plan: {
++            itemActions: { total: number; byAction: Record<string, number> };
++            planSaved: number;
++            productLinkOpened: number;
++            productLinkFailed: number;
++            /** Sessions with plan_saved / sessions with result_viewed. null when nobody viewed a result. */
++            saveRate: number | null;
++        };
+     };
+     reliability: {
+         analysis: {
+@@ -110,6 +119,10 @@ export function summarizeEvents(
+     let interrupted = 0;
+     let resumed = 0;
+     let retries = 0;
++    const itemActions = { total: 0, byAction: {} as Record<string, number> };
++    const savedSessions = new Set<string>();
++    let linkOpened = 0;
++    let linkFailed = 0;
+ 
+     const analysis = {
+         total: 0,
+@@ -148,6 +161,17 @@ export function summarizeEvents(
+             case 'retry_tapped':
+                 retries += 1;
+                 break;
++            case 'item_action':
++                itemActions.total += 1;
++                bump(itemActions.byAction, String(e.props.action ?? 'UNKNOWN'));
++                break;
++            case 'plan_saved':
++                savedSessions.add(e.sessionId);
++                break;
++            case 'product_link_opened':
++                if (e.props.ok === false) linkFailed += 1;
++                else linkOpened += 1;
++                break;
+             case 'analysis_finished': {
+                 analysis.total += 1;
+                 const outcome = e.props.outcome;
+@@ -216,6 +240,13 @@ export function summarizeEvents(
+                 resumed,
+                 resumeRate: ratio(resumed, interrupted),
+             },
++            plan: {
++                itemActions,
++                planSaved: savedSessions.size,
++                productLinkOpened: linkOpened,
++                productLinkFailed: linkFailed,
++                saveRate: ratio(savedSessions.size, f.resultViewed),
++            },
+         },
+         reliability: {
+             analysis: {
+@@ -254,6 +285,7 @@ export function formatSummary(s: MonitoringSummary): string {
+         `Task completion: ${p(i.taskCompletionRate)} | Biggest drop-off: ${i.biggestDropOff ?? 'none'}`,
+         `Blocked upload attempts: ${i.uploadBlocked.total} ${JSON.stringify(i.uploadBlocked.byReason)}`,
+         `Interruptions: ${i.interruptions.interrupted}, resumed: ${i.interruptions.resumed} (${p(i.interruptions.resumeRate)})`,
++        `Plan: item actions ${i.plan.itemActions.total} ${JSON.stringify(i.plan.itemActions.byAction)}, saved in ${i.plan.planSaved} sessions (${p(i.plan.saveRate)} of result views), product links opened ${i.plan.productLinkOpened} (failed ${i.plan.productLinkFailed})`,
+         `Analyses: ${r.analysis.total} (ok ${r.analysis.succeeded}, rejected ${r.analysis.rejected}, failed ${r.analysis.failed}) success ${p(r.analysis.successRate)}, failure ${p(r.analysis.failureRate)}`,
+         `Analysis time p50/p95: ${ms(r.analysis.durationMs.p50)} / ${ms(r.analysis.durationMs.p95)}`,
+         `API calls: ${r.api.total}, error rate ${p(r.api.errorRate)}, slow ${r.api.slowCalls}, network errors ${r.api.networkErrors}`,
+diff --git a/mobile/src/services/__tests__/warmUp.test.ts b/mobile/src/services/__tests__/warmUp.test.ts
+new file mode 100644
+index 0000000..028c9ca
+--- /dev/null
++++ b/mobile/src/services/__tests__/warmUp.test.ts
+@@ -0,0 +1,58 @@
++/// <reference types="jest" />
++import { createWarmUp } from '../warmUp';
++
++const ok = (status = 200) => jest.fn(async () => ({ status }) as Response);
++
++describe('createWarmUp', () => {
++    it('pings /health once and skips repeats inside the minimum gap', async () => {
++        let t = 0;
++        const f = ok();
++        const warm = createWarmUp({ baseUrl: 'https://api.test', fetchImpl: f as never, now: () => t, minGapMs: 1000 });
++        expect(await warm()).toBe(true);
++        expect(await warm()).toBe(false);
++        expect(f).toHaveBeenCalledTimes(1);
++        expect((f.mock.calls[0] as unknown[])[0]).toBe('https://api.test/health');
++        t = 1500;
++        expect(await warm()).toBe(true);
++        expect(f).toHaveBeenCalledTimes(2);
++    });
++
++    it('shares one request between concurrent callers', async () => {
++        const f = ok();
++        const warm = createWarmUp({ baseUrl: 'https://api.test', fetchImpl: f as never });
++        const [a, b] = await Promise.all([warm(), warm()]);
++        expect(a).toBe(true);
++        expect(b).toBe(true);
++        expect(f).toHaveBeenCalledTimes(1);
++    });
++
++    it('does nothing when no base URL is configured', async () => {
++        const f = ok();
++        expect(await createWarmUp({ baseUrl: '', fetchImpl: f as never })()).toBe(false);
++        expect(f).not.toHaveBeenCalled();
++    });
++
++    it('never throws and allows an immediate retry after a failure', async () => {
++        const f = jest.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ status: 200 });
++        const warm = createWarmUp({ baseUrl: 'https://api.test', fetchImpl: f as never });
++        expect(await warm()).toBe(false);
++        expect(await warm()).toBe(true);
++        expect(f).toHaveBeenCalledTimes(2);
++    });
++
++    it('treats an HTTP error status as not warm', async () => {
++        const warm = createWarmUp({ baseUrl: 'https://api.test', fetchImpl: ok(503) as never });
++        expect(await warm()).toBe(false);
++    });
++
++    it('wraps the call with the supplied runner so telemetry sees the status', async () => {
++        const seen: number[] = [];
++        const run = async <T,>(call: () => Promise<T>) => {
++            const r = await call();
++            seen.push((r as unknown as { status: number }).status);
++            return r;
++        };
++        await createWarmUp({ baseUrl: 'https://api.test', fetchImpl: ok(200) as never, run })();
++        expect(seen).toEqual([200]);
++    });
++});
+diff --git a/mobile/src/services/analysisApi.ts b/mobile/src/services/analysisApi.ts
+index a49765a..5bdef5d 100644
+--- a/mobile/src/services/analysisApi.ts
++++ b/mobile/src/services/analysisApi.ts
+@@ -5,6 +5,7 @@ import { Platform } from 'react-native';
+ import * as FileSystem from 'expo-file-system/legacy';
+ import { RoomDraft } from '../types/draft';
+ import { track, withApiTelemetry } from '../monitoring';
++import { createWarmUp } from './warmUp';
+ 
+ const devHost = __DEV__
+   ? Constants.expoConfig?.hostUri?.split(':')[0]
+@@ -286,6 +287,15 @@ async function requestJob(
+   };
+ }
+ 
++/** Wakes a sleeping backend (see warmUp.ts). Records one api_request event for GET /health. */
++export const warmUpBackend = createWarmUp({
++  baseUrl: API_BASE_URL,
++  run: (call) =>
++    withApiTelemetry(track, { method: 'GET', path: '/health' }, call, (r) => ({
++      status: (r as unknown as { status: number }).status,
++    })),
++});
++
+ export function uploadRoomJob(
+   draft: RoomDraft,
+   opts?: { debugScenario?: string },
+diff --git a/mobile/src/services/warmUp.ts b/mobile/src/services/warmUp.ts
+new file mode 100644
+index 0000000..f04cfcc
+--- /dev/null
++++ b/mobile/src/services/warmUp.ts
+@@ -0,0 +1,61 @@
++/**
++ * Wakes the backend before the user needs it.
++ *
++ * Why: the hosted API sleeps after ~15 minutes without traffic (free hosting tier). The first
++ * photo upload after a sleep took 12.5 to 14.4 s in 4 of 4 external test sessions with an idle gap
++ * of 18 minutes or more (9.7 s in the developer's), versus 0.6 s after a 3 minute gap
++ * (PostHog export of 2026-12-24).
++ * A cheap GET /health sent when the app opens, while the user is still choosing a photo,
++ * moves that wait out of the analysis step.
++ */
++export const WARM_UP_MIN_GAP_MS = 10 * 60 * 1000;
++export const WARM_UP_TIMEOUT_MS = 60 * 1000;
++
++export interface WarmUpDeps {
++    baseUrl: string;
++    fetchImpl?: typeof fetch;
++    now?: () => number;
++    /** Wraps the HTTP call (used for api_request telemetry). Receives the status when it resolves. */
++    run?: <T>(call: () => Promise<T>) => Promise<T>;
++    minGapMs?: number;
++    timeoutMs?: number;
++}
++
++/** Returns a function that pings /health at most once per `minGapMs` and never throws. */
++export function createWarmUp(deps: WarmUpDeps): () => Promise<boolean> {
++    const fetchImpl = deps.fetchImpl ?? fetch;
++    const now = deps.now ?? Date.now;
++    const run = deps.run ?? (<T,>(call: () => Promise<T>) => call());
++    const minGap = deps.minGapMs ?? WARM_UP_MIN_GAP_MS;
++    const timeout = deps.timeoutMs ?? WARM_UP_TIMEOUT_MS;
++    let lastStarted = Number.NEGATIVE_INFINITY;
++    let inFlight: Promise<boolean> | null = null;
++
++    return function warmUp(): Promise<boolean> {
++        if (!deps.baseUrl) return Promise.resolve(false);
++        if (inFlight) return inFlight;
++        if (now() - lastStarted < minGap) return Promise.resolve(false);
++        lastStarted = now();
++        const controller = typeof AbortController === 'undefined' ? null : new AbortController();
++        const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
++        inFlight = run(async () => {
++            const res = await fetchImpl(`${deps.baseUrl}/health`, {
++                method: 'GET',
++                headers: { Accept: 'application/json' },
++                signal: controller?.signal,
++            });
++            return { status: res.status };
++        })
++            .then((r) => r.status < 400)
++            .catch(() => {
++                // A failed ping must not block the next attempt for ten minutes.
++                lastStarted = Number.NEGATIVE_INFINITY;
++                return false;
++            })
++            .finally(() => {
++                if (timer) clearTimeout(timer);
++                inFlight = null;
++            });
++        return inFlight;
++    };
++}
+diff --git a/mobile/src/ui/Plan.tsx b/mobile/src/ui/Plan.tsx
+index a7f8e5c..055f84e 100644
+--- a/mobile/src/ui/Plan.tsx
++++ b/mobile/src/ui/Plan.tsx
+@@ -5,6 +5,7 @@ import { Button, green, s, Chip, mint, Link } from './kit';
+ import { Saved, cost, money, pick, offerLabel } from '../types/plan';
+ import { Thumb, ShopLink } from './Product';
+ import { Alternatives } from './Alternatives';
++import { track } from '../monitoring';
+ 
+ export default function Plan({
+   entry,
+@@ -49,6 +50,9 @@ export default function Plan({
+   );
+   const nAlt = item.alternatives?.length ?? 0;
+   const choose = (id: string | null) => {
++    track('item_action', {
++      action: id === null ? 'remove' : id === item.id ? 'revert' : 'replace',
++    });
+     const next = { ...choices };
+     if (id === item.id) delete next[item.id];
+     else next[item.id] = id;
+@@ -294,7 +298,10 @@ export default function Plan({
+       {Object.keys(choices).length > 0 && (
+         <Link
+           text="Khôi phục toàn bộ gợi ý ban đầu"
+-          onPress={() => change({ ...entry, choices: {} })}
++          onPress={() => {
++            track('item_action', { action: 'restore_all' });
++            change({ ...entry, choices: {} });
++          }}
+         />
+       )}
+       <Button
+diff --git a/mobile/src/ui/Product.tsx b/mobile/src/ui/Product.tsx
+index cf79af8..e768ba2 100644
+--- a/mobile/src/ui/Product.tsx
++++ b/mobile/src/ui/Product.tsx
+@@ -3,6 +3,7 @@ import { View, Image, Linking, Alert } from 'react-native';
+ import { green, s, Link } from './kit';
+ import type { Offer } from '../types/plan';
+ import Feather from '@expo/vector-icons/Feather';
++import { track } from '../monitoring';
+ 
+ export function Thumb({ url }: { url?: string }) {
+   const [failedUrl, setFailedUrl] = useState<string>();
+@@ -26,8 +27,12 @@ export function ShopLink({ product }: { product: Offer }) {
+     <Link
+       text={'Xem giá tại ' + product.source}
+       onPress={() => {
+-        Linking.openURL(product.productUrl).catch(() =>
+-          Alert.alert('Không mở được liên kết'),
++        Linking.openURL(product.productUrl).then(
++          () => track('product_link_opened', { ok: true }),
++          () => {
++            track('product_link_opened', { ok: false });
++            Alert.alert('Không mở được liên kết');
++          },
+         );
+       }}
+     />
